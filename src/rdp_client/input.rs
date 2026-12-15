@@ -20,6 +20,7 @@ pub(super) enum Command {
     Input(Event),
     /// Ask the server to repaint the whole desktop.
     Refresh,
+    Background(bool),
     /// Ask the server for a keyframe of its H.264.
     Keyframe,
     /// Ask the server for a new desktop size, over Display Control.
@@ -134,6 +135,10 @@ impl Input {
     /// Ask the server to repaint the whole desktop.
     pub fn refresh(&self) {
         self.push(Command::Refresh);
+    }
+
+    pub(crate) fn background(&self, hidden: bool) {
+        self.push(Command::Background(hidden));
     }
 
     /// Ask the server for a keyframe of every surface's H.264, on a session whose

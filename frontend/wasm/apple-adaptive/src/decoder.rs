@@ -372,6 +372,8 @@ pub struct Decoder {
     updates: u32,
     /// Cached tiles by index, allocated at the first.
     cache: Vec<[i8; CACHED_Y + CACHED_CR + CACHED_CB]>,
+    // 缓存索引会反复引用同一组系数。解码后的像素始终不透明，首像素为零表示未命中。
+    cached_pixels: Vec<[u32; 64]>,
     cached: u32,
     written: u16,
     /// The index a tile was last drawn from the cache by, which "the next" counts
@@ -397,6 +399,7 @@ impl Decoder {
             huffman: Huffman::ac_luminance(),
             updates: 0,
             cache: Vec::new(),
+            cached_pixels: Vec::new(),
             cached: 0,
             written: 0,
             drawn: 0,
@@ -460,6 +463,8 @@ impl Decoder {
             luminance[i] = i32::from(body[1 + i]);
             chrominance[i] = i32::from(body[65 + i]);
         }
+        // 量化表改变后旧系数仍有效，旧像素必须重新计算。
+        self.cached_pixels.clear();
         self.tables = Some(Tables {
             luminance,
             chrominance,
@@ -542,7 +547,11 @@ impl Decoder {
                 })?;
                 tile.update = self.updates;
                 tile.copied = None;
-                let mut drawn = self.read_tile(&scan);
+                // 整块覆盖时无需从帧缓冲读回旧像素。边缘复制和无效索引仍须保留旧值。
+                let mut drawn = match command {
+                    0 | 3..=5 => [BLACK; 64],
+                    _ => self.read_tile(&scan),
+                };
                 match command {
                     0 => drawn = [WHITE; 64],
                     1 => {
@@ -640,7 +649,7 @@ impl Decoder {
             match bits.get(2) {
                 0 => {}
                 1 => {
-                    let mut drawn = self.read_tile(&scan);
+                    let mut drawn = [BLACK; 64];
                     let entry = refine(&mut bits, &tile.coded, cr_count, cb_count, &self.huffman)?;
                     let block = entry.block();
                     inverse(&block, &tables, &mut drawn);
@@ -694,7 +703,12 @@ impl Decoder {
         let (w, h) = scan.clipped();
         for row in 0..h {
             let start = (scan.y() + row) * self.width + scan.x();
-            tile[row * 8..row * 8 + w].copy_from_slice(&self.pixels[start..start + w]);
+            // 完整行使用固定长度拷贝，让 WASM 编译器直接搬运 8 个像素。
+            if w == 8 {
+                tile[row * 8..row * 8 + 8].copy_from_slice(&self.pixels[start..start + 8]);
+            } else {
+                tile[row * 8..row * 8 + w].copy_from_slice(&self.pixels[start..start + w]);
+            }
         }
         tile
     }
@@ -704,7 +718,11 @@ impl Decoder {
         let (w, h) = scan.clipped();
         for row in 0..h {
             let start = (scan.y() + row) * self.width + scan.x();
-            self.pixels[start..start + w].copy_from_slice(&tile[row * 8..row * 8 + w]);
+            if w == 8 {
+                self.pixels[start..start + 8].copy_from_slice(&tile[row * 8..row * 8 + 8]);
+            } else {
+                self.pixels[start..start + w].copy_from_slice(&tile[row * 8..row * 8 + w]);
+            }
         }
     }
 
@@ -734,6 +752,16 @@ impl Decoder {
         let Some(cached) = self.cache.get(usize::from(entry)) else {
             return;
         };
+        self.drawn = entry;
+        if self.cached_pixels.is_empty() {
+            self.cached_pixels
+                .resize(usize::from(CACHE_READ_MAX) + 1, [0; 64]);
+        }
+        let pixels = &mut self.cached_pixels[usize::from(entry)];
+        if pixels[0] != 0 {
+            *tile = *pixels;
+            return;
+        }
         let mut block = Block::ZERO;
         for k in 0..CACHED_Y {
             block.y[NATURAL[k]] = i16::from(cached[k]);
@@ -745,7 +773,7 @@ impl Decoder {
             block.cb[NATURAL[k]] = i16::from(cached[CACHED_Y + CACHED_CR + k]);
         }
         inverse(&block, tables, tile);
-        self.drawn = entry;
+        *pixels = *tile;
     }
 
     fn cache_entry(&mut self, entry: Refined) {
@@ -759,6 +787,9 @@ impl Decoder {
         } else {
             self.written + 1
         };
+        if let Some(pixels) = self.cached_pixels.get_mut(usize::from(self.written)) {
+            pixels[0] = 0;
+        }
         let slot = &mut self.cache[usize::from(self.written)];
         slot[..CACHED_Y].copy_from_slice(&entry.y);
         slot[CACHED_Y..CACHED_Y + CACHED_CR].copy_from_slice(&entry.cr);
@@ -1233,6 +1264,11 @@ fn idct(coefficients: &[i16; 64], quantization: &[i32; 64]) -> [u8; 64] {
             i => (i - 896) as u8,
         }
     }
+    // 只有直流分量的色度块每个采样值相同，保留原两次缩放和取整。
+    if coefficients[1..].iter().all(|&v| v == 0) {
+        let dc = i64::from(coefficients[0]) * i64::from(quantization[0]);
+        return [limit(descale(dc << PASS1_BITS, PASS1_BITS + 3)); 64];
+    }
     let mut workspace = [0i32; 64];
     for column in 0..8 {
         let at = |row: usize| {
@@ -1510,6 +1546,39 @@ mod tests {
             "{:x?}",
             tile(&decoder, 0, 0)
         );
+    }
+
+    #[test]
+    fn cached_pixels_follow_table_changes_and_slot_reuse() {
+        let mut d = decoder(8, 8);
+        let entry = |dc| {
+            let mut y = [0; CACHED_Y];
+            y[0] = dc;
+            Refined {
+                y,
+                cr: [0; CACHED_CR],
+                cb: [0; CACHED_CB],
+                cr_block: [0; 64],
+                cb_block: [0; 64],
+            }
+        };
+        let draw = |d: &mut Decoder, index| {
+            let mut pixels = [WHITE; 64];
+            d.draw_cached(index, &d.tables.clone().unwrap(), &mut pixels);
+            pixels
+        };
+        d.cache_entry(entry(16));
+        assert_eq!(draw(&mut d, 1), [rgb(130, 130, 130); 64]);
+        d.resize(16, 8);
+        d.drawn = 0;
+        assert_eq!(draw(&mut d, 1), [rgb(130, 130, 130); 64]);
+        assert_eq!(d.drawn, 1);
+        assert_eq!(draw(&mut d, 2), [WHITE; 64]);
+        d.tables(&[2; TABLES_LEN]).unwrap();
+        assert_eq!(draw(&mut d, 1), [rgb(132, 132, 132); 64]);
+        d.written = CACHE_WRITE_MAX;
+        d.cache_entry(entry(-16));
+        assert_eq!(draw(&mut d, 1), [rgb(124, 124, 124); 64]);
     }
 
     #[test]

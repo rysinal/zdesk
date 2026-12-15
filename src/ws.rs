@@ -348,6 +348,7 @@ const BASELINE_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct PaintTracker {
+    apple_adaptive: bool,
     pending: VecDeque<PendingPaint>,
     /// Where this attachment's verdict about the link is published for the
     /// encoders — see [`LinkFeedback`]. `None` in tests that only assert the
@@ -441,8 +442,17 @@ impl PaintTracker {
     /// distance. An attachment owing nothing always may — that is what keeps the
     /// lag rule from being a deadlock rather than a pacing.
     fn admits_a_batch(&self) -> bool {
-        self.in_flight() < PAINT_WINDOW
-            && self.behind().saturating_sub(self.distance()) <= PAINT_LAG_LIMIT
+        let limit = PAINT_LAG_LIMIT.max(self.adaptive_distance() + KEEPING_UP);
+        self.in_flight() < PAINT_WINDOW && self.behind() <= limit
+    }
+
+    // 私有 worker 的 WebSocket 对端是本机网关，Pong 没有经过浏览器。
+    // 仅为 Apple Adaptive 计入本连接最快的绘制往返，限制慢解码能放宽的额度。
+    fn adaptive_distance(&self) -> Duration {
+        if self.apple_adaptive {
+            return self.fastest.unwrap_or_default().min(PAINT_LAG_LIMIT);
+        }
+        Duration::ZERO
     }
 
     /// A ping is going out behind `sequence`: its payload, numbered, and the
@@ -579,7 +589,12 @@ impl PaintTracker {
     /// distance allows — see [`KEEPING_UP`].
     fn keeping_up(&self) -> bool {
         let slowest = self.behind().max(self.last_round_trip);
-        slowest.saturating_sub(self.distance()) <= KEEPING_UP
+        let distance = if self.apple_adaptive {
+            self.adaptive_distance()
+        } else {
+            self.baseline().or(self.fastest).unwrap_or_default()
+        };
+        slowest.saturating_sub(distance) <= KEEPING_UP
     }
 
     /// Record a batch about to be written, and return the queue budget to give
@@ -1511,7 +1526,12 @@ async fn outbound<S>(
             for event in std::iter::once(event).chain(std::iter::from_fn(|| events.try_recv().ok()))
             {
                 match event {
-                    AttachEvent::Msg(msg) => run.push(msg),
+                    AttachEvent::Msg(msg) => {
+                        if matches!(msg, ServerMsg::StandardStart { .. }) {
+                            outbound_paint.lock().unwrap().apple_adaptive = true;
+                        }
+                        run.push(msg);
+                    }
                     AttachEvent::Evicted => {
                         evicted = true;
                         break;
@@ -1759,10 +1779,20 @@ async fn display(
         }
         match msg {
             Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientMsg>(&text) {
+                Ok(
+                    input @ ClientMsg::PaintAck {
+                        background: Some(_),
+                        ..
+                    },
+                ) => {
+                    // 可见性沿用绘制反馈通道，序号是上次确认值，不重复释放窗口。
+                    sessions.forward_display_input(id, input);
+                }
                 Ok(ClientMsg::PaintAck {
                     sequence,
                     queued_ms,
                     draw_ms,
+                    ..
                 }) => {
                     paint
                         .lock()
@@ -1786,7 +1816,10 @@ async fn display(
                     | ClientMsg::Viewport { .. }
                     | ClientMsg::HostDisplay(_)),
                 ) => sessions.forward_display_input(id, input),
-                // The one session message a display socket carries: the browser
+                Ok(ClientMsg::ClipboardRequest) => {
+                    sessions.forward_display_clipboard(id, ClientMsg::FetchAppleClipboard)
+                }
+                // The browser
                 // hands its clipboard over to the tab that has focus, and a tab of
                 // its own has no session socket to send it on.
                 Ok(clipboard @ ClientMsg::Clipboard { .. }) => {
@@ -1955,6 +1988,7 @@ async fn session(
                     sequence,
                     queued_ms,
                     draw_ms,
+                    ..
                 }) => {
                     paint
                         .lock()
@@ -2095,6 +2129,29 @@ mod tests {
         let media = Query::<WsParams>::try_from_uri(&"/ws/audio?session=t".parse::<Uri>().unwrap())
             .expect("the media sockets carry the token alone");
         assert_eq!(media.0.session.as_deref(), Some("t"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_uses_browser_ack_distance_instead_of_the_local_pong() {
+        let mut paint = PaintTracker::default();
+        let ping = paint.pinged(0);
+        paint.ponged(&ping);
+        paint.sent(1, Vec::new());
+        tokio::time::advance(Duration::from_millis(98)).await;
+        paint.acknowledge(1, 0, 0);
+        paint.sent(2, Vec::new());
+        tokio::time::advance(Duration::from_millis(160)).await;
+        assert!(!paint.admits_a_batch());
+        assert!(!paint.keeping_up());
+        paint.apple_adaptive = true;
+        assert!(paint.admits_a_batch());
+        assert!(paint.keeping_up());
+        tokio::time::advance(Duration::from_millis(40)).await;
+        assert!(!paint.admits_a_batch());
+        assert!(!paint.keeping_up());
+        paint.fastest = Some(Duration::from_secs(2));
+        tokio::time::advance(Duration::from_millis(51)).await;
+        assert!(!paint.admits_a_batch());
     }
 
     #[test]

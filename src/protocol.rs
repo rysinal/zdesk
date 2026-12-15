@@ -312,9 +312,10 @@ pub enum ClientMsg {
     /// `sequence` comes from the batch header. `queued_ms` is how long the
     /// command waited behind earlier painter work, and `draw_ms` is the time
     /// spent parsing, decoding and drawing this batch once its turn began.
-    /// This is attachment transport feedback, consumed by `ws`; engines never
-    /// see it.
+    /// Only an explicit visibility change also reaches the display engine.
     PaintAck {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<bool>,
         sequence: u32,
         #[serde(rename = "queuedMs")]
         queued_ms: u32,
@@ -372,6 +373,9 @@ pub enum ClientMsg {
     /// alongside the automatic pushes: a browser attaching mid-session has
     /// missed every one of them. See docs/architecture.md.
     ClipboardRequest,
+    // 画布上的 ⌘C 只能接收 Mac 实际回包，不能用面板的缓存应答。
+    #[serde(skip)]
+    FetchAppleClipboard,
     /// Share the display identified by the last [`ServerMsg::Displays`].
     ///
     /// Acted on by the VNC engine's Apple dialect and by wlshare, whose outputs
@@ -1558,6 +1562,10 @@ pub struct MosaicRegion {
 /// post-login state it is in — the target picker, or a live desktop.
 #[derive(Debug, Clone)]
 pub enum ServerMsg {
+    ArdFrameStats {
+        frames: u32,
+        elapsed_ms: u64,
+    },
     /// One access unit of a stream the remote coded, passed. It has no text encoding and is not a control message:
     /// it is a binary record, and [`crate::wire`] puts it in a batch in its place
     /// among the control messages around it, which is load-bearing.
@@ -1569,7 +1577,9 @@ pub enum ServerMsg {
     /// the [`ServerMsg::Graphics`] records after this compose, and whatever a client
     /// held of a pipeline or a video stream before it is done with. `engine` is the
     /// engine that sent it ([`ServerMsg::stamped`]).
-    GraphicsStart { engine: u64 },
+    GraphicsStart {
+        engine: u64,
+    },
     /// One of a Mac's rectangles in its Adaptive picture, passed for the browser to
     /// decode. A binary record like [`ServerMsg::Video`], ordered the same way.
     Standard(StandardUnit),
@@ -1577,7 +1587,9 @@ pub enum ServerMsg {
     /// [`ServerMsg::Standard`] records after this draw, and whatever a client held
     /// of a video stream before it is done with. `engine` is the engine that sent
     /// it ([`ServerMsg::stamped`]).
-    StandardStart { engine: u64 },
+    StandardStart {
+        engine: u64,
+    },
     /// A rectangle of the desktop in the tiles this gateway codes. A binary record like
     /// [`ServerMsg::Video`], ordered the same way.
     Tile(TileUnit),
@@ -1585,7 +1597,9 @@ pub enum ServerMsg {
     /// following ([`ServerMsg::Tile`]), and whatever a client held of a stream, a
     /// pipeline or a Mac's own picture before it is done with. `engine` is the engine
     /// that sent it ([`ServerMsg::stamped`]).
-    TilesStart { engine: u64 },
+    TilesStart {
+        engine: u64,
+    },
     /// An access unit of one moving region's stream in wlshare's tiles, H.264 as
     /// its [`ServerMsg::RegionFormat`] said. A binary
     /// record like [`ServerMsg::Video`], ordered the same way.
@@ -1627,7 +1641,10 @@ pub enum ServerMsg {
     /// until a [`ServerMsg::RegionFormat`] starts another, and what it last drew stays
     /// until the tiles sent after this draw over it. `engine` is the engine that sent
     /// it ([`ServerMsg::stamped`]).
-    RegionEnd { stream: u8, engine: u64 },
+    RegionEnd {
+        stream: u8,
+        engine: u64,
+    },
     /// Where moving region `stream` of wlshare's tiles moves, the box around the
     /// pixels that changed in it, in framebuffer pixels and inside the stream's
     /// rectangle, and why wlshare made a region of it: wlshare's mark, which it
@@ -1656,7 +1673,11 @@ pub enum ServerMsg {
     /// resample that to its own display, which is what keeps a remote the same
     /// physical size on a 1x screen and a Retina one. A size that arrived without
     /// its density would be presented at the wrong size until the next message.
-    Resize { w: u16, h: u16, scale: f32 },
+    Resize {
+        w: u16,
+        h: u16,
+        scale: f32,
+    },
     /// The remote pointer shape changed, and with it the fact that **the
     /// browser** owns pointer rendering for this session — a server that
     /// composites the cursor into the framebuffer (a VNC server that ignores
@@ -1667,7 +1688,9 @@ pub enum ServerMsg {
     Cursor(Option<CursorShape>),
     /// A fatal session error the client should surface. The session then
     /// returns to the picker, so the browser shows this against the picker.
-    Error { message: String },
+    Error {
+        message: String,
+    },
     /// No target is selected: show the post-login target picker. Sent on attach
     /// to an idle slot, on disconnect ("End session"), and when an engine
     /// ends (the remote hung up, or a connect failure after its `Error`).
@@ -1676,7 +1699,9 @@ pub enum ServerMsg {
     /// it is running: a picture start from one of them that reaches the page after
     /// this, late on the display socket, which is not ordered against the session
     /// socket, is from a session that has ended ([`ServerMsg::stamped`]).
-    Picker { engines: u64 },
+    Picker {
+        engines: u64,
+    },
     /// A live target, what its session was started with and its client-visible
     /// capabilities. `audio` says the session carries the remote's sound, not
     /// whether any is arriving.
@@ -1770,7 +1795,10 @@ pub enum ServerMsg {
     /// Apple's second event message. It rides here rather than on `connected`
     /// because a display's own tab hears this and not that. A client sends any
     /// other remote a pinch and a coasting as the wheels they came as.
-    RemoteOs { macos: bool, gestures: bool },
+    RemoteOs {
+        macos: bool,
+        gestures: bool,
+    },
     /// What an RDP host's graphics pipeline has drawn with so far, by codec, and
     /// whether that is lossless — which a Windows host's image
     /// quality policy decides and nothing in the protocol says
@@ -1797,7 +1825,12 @@ pub enum ServerMsg {
     /// part of it. The second display's tab composes nothing: its picture is this
     /// part of the session page's, handed across the browser by that page, so a
     /// pipeline is composed once however many tabs show it (`displayRelay.ts`).
-    GraphicsView { x: u16, y: u16, w: u16, h: u16 },
+    GraphicsView {
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    },
     /// A High Performance Mac is being resized, and the picture is not the
     /// window's yet: `active` goes true when the window reports a new size and
     /// false once the Mac's answering layout has held still. The browser covers
@@ -1805,7 +1838,9 @@ pub enum ServerMsg {
     /// intermediate modes and repaints of a settling resize are not presented.
     /// Sent only by the Apple High Performance engine, and again on reattach
     /// while a resize is in progress.
-    Resizing { active: bool },
+    Resizing {
+        active: bool,
+    },
     /// A High Performance Mac's media stream has sent no picture of the display
     /// shown: `active` is true from connect, from every display change and from a
     /// stream the Mac restarts, and false behind the stream's first picture of
@@ -1813,7 +1848,9 @@ pub enum ServerMsg {
     /// says the screen is not available meanwhile and sends no input, as under
     /// [`ServerMsg::Resizing`]: nobody can see what it would do. Sent only by the
     /// Apple High Performance engine, and again on reattach while it holds.
-    ScreenUnavailable { active: bool },
+    ScreenUnavailable {
+        active: bool,
+    },
     /// A High Performance Mac has said it sends no picture of the display shown,
     /// at the size the `Resize` before this describes: `active` is true once its
     /// own report on the display's leg says so of a stream that has brought no
@@ -1827,17 +1864,24 @@ pub enum ServerMsg {
     /// [`ServerMsg::ScreenUnavailable`] meanwhile, suggests another size in that
     /// notice's place, and the HEVC where `hevc` is set. Sent only by the Apple
     /// High Performance engine, and again on reattach while it holds.
-    PictureWithheld { active: bool, hevc: bool },
+    PictureWithheld {
+        active: bool,
+        hevc: bool,
+    },
     /// The remote host has said nothing for longer than its own beat allows
     /// ([`crate::engine::Silence`]): `active` is true once it has, and false at its
     /// next word. The session is still open and the picture is the last one the
     /// host sent, so the browser says the host is not responding and sends no
     /// input until it does. Sent by an engine whose host has a beat to miss, an RDP
     /// host's heartbeat and a Mac's, and again on reattach while it holds.
-    HostSilent { active: bool },
+    HostSilent {
+        active: bool,
+    },
     /// The answer to [`ClientMsg::Ping`], naming its `n`. Written by the socket
     /// the ping came on, never by an engine.
-    Pong { n: u32 },
+    Pong {
+        n: u32,
+    },
     /// Why the desktop the `Resize` before this describes has no picture, or `None`
     /// when it has one: past what a video stream encodes. No picture follows until
     /// a `Resize` without a cause. Sent after every `Resize` of a source that holds
@@ -1845,7 +1889,9 @@ pub enum ServerMsg {
     /// one that refuses it. The browser says so over the desktop, and offers the
     /// remote's displays where it lists them, since choosing a smaller one is how
     /// such a desktop gets back.
-    Oversize { cause: Option<HoldCause> },
+    Oversize {
+        cause: Option<HoldCause>,
+    },
     /// The remote's clipboard text, either pushed when the engine observes a
     /// change or returned from its cache for [`ClientMsg::ClipboardRequest`].
     /// `requested` distinguishes those paths so an explicit panel read does
@@ -1993,6 +2039,11 @@ pub enum WireFrame {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum ControlMsg<'a> {
+    ArdFrameStats {
+        frames: u32,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: u64,
+    },
     Resize {
         w: u16,
         h: u16,
@@ -2185,6 +2236,7 @@ impl ServerMsg {
                 | ServerMsg::GraphicsView { .. }
                 | ServerMsg::Standard(_)
                 | ServerMsg::StandardStart { .. }
+                | ServerMsg::ArdFrameStats { .. }
                 | ServerMsg::Tile(_)
                 | ServerMsg::TilesStart { .. }
                 | ServerMsg::Region(_)
@@ -2215,6 +2267,12 @@ impl ServerMsg {
     /// caller sending one on its own.
     pub fn text_frame(&self) -> Option<String> {
         Some(match self {
+            ServerMsg::ArdFrameStats { frames, elapsed_ms } => {
+                control(&ControlMsg::ArdFrameStats {
+                    frames: *frames,
+                    elapsed_ms: *elapsed_ms,
+                })
+            }
             ServerMsg::Video(_)
             | ServerMsg::Graphics(_)
             | ServerMsg::Standard(_)
@@ -2620,6 +2678,7 @@ mod tests {
             )
             .unwrap(),
             ClientMsg::PaintAck {
+                background: None,
                 sequence: 41,
                 queued_ms: 7,
                 draw_ms: 13

@@ -2274,6 +2274,10 @@ async fn active_loop(
                     info!("rdp: input channel closed; session shut down");
                     break;
                 };
+                if let ClientMsg::PaintAck { background: Some(hidden), .. } = &msg {
+                    input.background(*hidden);
+                    continue;
+                }
                 // A (re)attached browser needs the desktop size and a full
                 // repaint from the server-owned framebuffer.
                 if matches!(msg, ClientMsg::Refresh) {
@@ -3106,7 +3110,9 @@ fn translate_input(
         ClientMsg::Refresh => Vec::new(),
         // Both halves of the clipboard pair are answered by the active loop, on the
         // clipboard channel, before translation.
-        ClientMsg::Clipboard { .. } | ClientMsg::ClipboardRequest => Vec::new(),
+        ClientMsg::Clipboard { .. }
+        | ClientMsg::ClipboardRequest
+        | ClientMsg::FetchAppleClipboard => Vec::new(),
         // The camera socket's messages, which act on the slot's camera bridge; the
         // camera reaches this engine through its feed, never through input.
         ClientMsg::CameraFormat { .. } | ClientMsg::CameraUnavailable => Vec::new(),

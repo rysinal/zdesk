@@ -186,7 +186,9 @@ const MAX_STANDARD_BODY: u32 = 64 << 20;
 /// docs/apple-vnc-889.md), and a large buffer here would show it a fast one. A
 /// session of the Mac's Full quality, which has no precision to adapt, is read
 /// as any VNC server is, and its tiles pace the browser.
-const STANDARD_RECEIVE_BUFFER: usize = 32 * 1024;
+// 约 79 毫秒的 40 Mbit/s 画面。避免高延迟链路受 32 KiB 限制，
+// 也避免节点的大接收缓冲在绘制反压期间积压数秒旧画面。
+const STANDARD_RECEIVE_BUFFER: usize = 384 * 1024;
 /// The longest a passed stream's fence echo is held for the browser's delivery of
 /// what came before it ([`VideoSink::fence_hold`]). A client that is not drawing
 /// acknowledges nothing, and the wait its oldest batch shows grows without bound,
@@ -741,8 +743,7 @@ struct DesktopState {
     /// resize's place — see [`read_output_scale`].
     repaint_owed: bool,
     /// The interval the Mac's unasked updates are armed with, in microseconds,
-    /// fixed for the session ([`push_interval_us`]): what every layout re-arms
-    /// with, unless the session is paused ([`Self::armed_interval`]).
+    /// retained across layout changes, including a background interval.
     push_interval_us: u32,
     /// A Standard session's page is hidden, and the Mac's unasked updates are off
     /// until it shows ([`set_paused`]).
@@ -4003,9 +4004,19 @@ async fn active_loop<R: AsyncRead + Unpin + Send + 'static>(
     // wherever the pointer is.
     let mut admitted = (false, false);
 
+    // 多人观看时 Mac 仍可能按最快连接推送。后台关闭本路自动推送，按需拉增量，错过的周期不补发。
+    let mut background_poll = tokio::time::interval(Duration::from_millis(250));
+    background_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut polling_background = false;
     let result = loop {
         let gesture_ends = wheel.gesture_ends();
         tokio::select! {
+            _ = background_poll.tick(), if polling_background => {
+                let size = desktop.lock().unwrap().poll_size();
+                if let Err(e) = send(&uplink, &update_request(true, size)).await {
+                    break Err(e);
+                }
+            }
             res = &mut read_task => {
                 write_task.abort();
                 return res.map_err(|e| anyhow::anyhow!("read task failed: {e}"))?;
@@ -4127,6 +4138,19 @@ async fn active_loop<R: AsyncRead + Unpin + Send + 'static>(
                 };
                 // A display socket for the second virtual display came or went.
                 let input = match input {
+                    ClientMsg::FetchAppleClipboard => {
+                        if apple && let Err(e) = fetch_apple_selection(&clipboard, &uplink).await {
+                            break Err(e);
+                        }
+                        continue;
+                    }
+                    ClientMsg::PaintAck { background: Some(hidden), .. } => {
+                        if let Err(e) = set_background(&uplink, &desktop, hidden).await {
+                            break Err(e);
+                        }
+                        polling_background = desktop.lock().unwrap().push_interval_us == PUSH_DISABLED;
+                        continue;
+                    }
                     // On a wlshare target the display is a connection of its own.
                     ClientMsg::DisplayShown { display: shown, feed } if beside_plan.is_some() => {
                         // The one before it goes first: wlshare shows the output
@@ -5441,6 +5465,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
     // fence is echoed.
     let mut held_fences: VecDeque<(tokio::time::Instant, bool, Vec<u8>)> = VecDeque::new();
     let mut cycle = UpdateCycle::new();
+    let adaptive = desktop.lock().unwrap().standard == Some(StandardQuality::Adaptive);
+    let mut stats_since = tokio::time::Instant::now();
+    let mut frames = 0u32;
     loop {
         // Raced against the next message rather than awaited on its own, so a paced
         // video stream still hands over pixels the mirror is holding when the remote
@@ -5505,6 +5532,17 @@ async fn read_loop<R: AsyncRead + Unpin>(
         }
         let read = tokio::select! {
             byte = reader.read_u8(), if !blocked => byte,
+
+            // Only between complete messages, including when the desktop is idle.
+            () = tokio::time::sleep_until(stats_since + Duration::from_secs(1)), if adaptive => {
+                let now = tokio::time::Instant::now();
+                sink.msg(ServerMsg::ArdFrameStats {
+                    frames: std::mem::take(&mut frames),
+                    elapsed_ms: (now - stats_since).as_millis() as u64,
+                }).await?;
+                stats_since = now;
+                continue;
+            }
 
             () = fence_due, if !held_fences.is_empty() => {
                 let (.., echo) = held_fences.pop_front().expect("guarded");
@@ -5684,6 +5722,10 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 // has. After the loop rather than inside it, so a `LastRect` breaking
                 // out still reaches it.
                 cycle.read();
+                // Count an update once, regardless of rectangle count or wire batching.
+                if adaptive && painted {
+                    frames += 1;
+                }
                 sink.frame().await?;
                 // A tab that went while its display was waited on leaves the
                 // canvas's stream carrying the picture.
@@ -6340,6 +6382,18 @@ async fn emit_clipboard(sink: &VideoSink, snapshot: ClipboardSnapshot, requested
     })
     .await
     .is_err()
+}
+
+// 复用 Mac 变更通知的在途请求。没有文本时不回填上次的缓存。
+async fn fetch_apple_selection(
+    clipboard: &SharedClipboard,
+    uplink: &SharedUplink,
+) -> anyhow::Result<()> {
+    let fetch = clipboard.lock().unwrap().begin_apple_fetch(false);
+    if let Some(session_id) = fetch {
+        send(uplink, &vnc_apple_clipboard::fetch(session_id)).await?;
+    }
+    Ok(())
 }
 
 /// Answer an Apple clipboard read immediately, then refresh it asynchronously
@@ -9217,7 +9271,9 @@ fn translate_input(
         ClientMsg::Visibility { .. } => Vec::new(),
         // Intercepted by the input loop (the clipboard bridge, which needs the
         // shared buffer and the tile sink) before translation.
-        ClientMsg::Clipboard { .. } | ClientMsg::ClipboardRequest => Vec::new(),
+        ClientMsg::Clipboard { .. }
+        | ClientMsg::ClipboardRequest
+        | ClientMsg::FetchAppleClipboard => Vec::new(),
         // Session-control messages act on the slot, not an engine — the ws
         // bridge handles them and they never reach here. `CameraFormat` and
         // `CameraUnavailable` are the camera socket's, never forwarded as input:
@@ -9327,6 +9383,33 @@ async fn set_paused(
         uplink.send(&update_request(false, size)).await?;
     }
     Ok(())
+}
+
+// Apple 的全一间隔表示关闭自动推送。始终保留原区域，避免破坏增量画面。
+const PUSH_DISABLED: u32 = u32::MAX;
+
+async fn set_background(
+    uplink: &SharedUplink,
+    desktop: &SharedDesktop,
+    hidden: bool,
+) -> anyhow::Result<()> {
+    let interval = if hidden {
+        PUSH_DISABLED
+    } else {
+        vnc_apple::PUSH_INTERVAL_STANDARD_US
+    };
+    let mut uplink = uplink.lock().await;
+    let size = {
+        let mut d = desktop.lock().unwrap();
+        if d.standard.is_none() || d.media_stream || d.push_interval_us == interval {
+            return Ok(());
+        }
+        d.push_interval_us = interval;
+        d.poll_size()
+    };
+    uplink
+        .send(&vnc_apple::auto_framebuffer_update(interval, size))
+        .await
 }
 
 /// The interval a session arms the Mac's unasked updates with: High
@@ -10736,6 +10819,73 @@ mod tests {
             forwarded(&sink, &mut rx).await,
             Some(ServerMsg::Cursor(Some(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn visibility_only_changes_standard_mac_push_interval() {
+        let (uplink, sent) = test_uplink();
+        let size = (64, 32);
+        let desktop = shared_desktop(size, None, None);
+        set_background(&uplink, &desktop, true).await.unwrap();
+        assert!(written(&sent).is_empty());
+        desktop.lock().unwrap().standard = Some(StandardQuality::Adaptive);
+        for hidden in [true, true, false] {
+            set_background(&uplink, &desktop, hidden).await.unwrap();
+        }
+        let mut expected = vnc_apple::auto_framebuffer_update(u32::MAX, size);
+        expected.extend(vnc_apple::auto_framebuffer_update(0, size));
+        assert_eq!(written(&sent), expected);
+        assert_eq!(desktop.lock().unwrap().push_interval_us, 0);
+    }
+
+    #[tokio::test]
+    async fn adaptive_stats_count_updates_not_rectangles() {
+        tokio::time::pause();
+        let (mut server, reader) = tokio::io::duplex(256);
+        let (uplink, _sent) = test_uplink();
+        let (sink, mut rx) = test_sink();
+        let desktop = shared_desktop((64, 32), None, None);
+        desktop.lock().unwrap().standard = Some(StandardQuality::Adaptive);
+        let shared = test_shared(uplink, desktop, test_shadow((64, 32)));
+        let task = tokio::spawn(read_loop(
+            reader,
+            shared,
+            false,
+            Some(Apple::default()),
+            sink,
+        ));
+        // A drag and a user request can precede the next frame. Neither ends
+        // the session, shifts the stream or counts as a picture update.
+        let mut wire = vec![0x20];
+        wire.extend_from_slice(&[0; 11]);
+        wire.extend_from_slice(&3u32.to_be_bytes());
+        wire.extend_from_slice(&[0xff; 3]);
+        wire.extend_from_slice(&[0x23, 0, 0, 16]);
+        wire.extend_from_slice(&[0; 14]);
+        wire.extend_from_slice(&[0xff; 2]);
+        wire.extend_from_slice(&[0, 0, 0, 2]);
+        for x in [0u16, 16] {
+            for value in [x, 0, 16, 16] {
+                wire.extend_from_slice(&value.to_be_bytes());
+            }
+            wire.extend_from_slice(&vnc_apple::ENCODING_ADAPTIVE.to_be_bytes());
+            wire.extend_from_slice(&[0, 0, 0, 1, 0]);
+        }
+        wire.extend_from_slice(&[0, 0, 0, 0]);
+        server.write_all(&wire).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(rx.recv().await, Some(ServerMsg::Standard(_))));
+        }
+        for expected in [1, 0] {
+            let msg = rx.recv().await.unwrap();
+            assert!(msg.is_display());
+            let raw = msg.text_frame().unwrap();
+            let stats: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(stats["type"], "ardFrameStats");
+            assert_eq!(stats["frames"], expected);
+            assert!(stats["elapsedMs"].as_u64().unwrap() >= 1000);
+        }
+        task.abort();
     }
 
     /// A rectangle of a Mac's Adaptive picture reaches the browser as it came, where
@@ -16073,6 +16223,23 @@ mod tests {
                 ..
             }) if text == "copied on the Mac ✓"
         ));
+    }
+
+    #[tokio::test]
+    async fn apple_selection_fetch_coalesces_without_requesting_a_cached_answer() {
+        let (uplink, sent) = test_uplink();
+        let clipboard = Arc::new(std::sync::Mutex::new(ClipboardState {
+            remote: Some(ClipboardSnapshot::changed("cached".to_owned(), None)),
+            apple_session_id: 7,
+            ..ClipboardState::default()
+        }));
+        fetch_apple_selection(&clipboard, &uplink).await.unwrap();
+        fetch_apple_selection(&clipboard, &uplink).await.unwrap();
+        assert_eq!(written(&sent), vnc_apple_clipboard::fetch(7));
+        assert_eq!(
+            clipboard.lock().unwrap().finish_apple_fetch(),
+            (false, None)
+        );
     }
 
     #[tokio::test]
