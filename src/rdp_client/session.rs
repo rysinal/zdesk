@@ -1227,6 +1227,7 @@ struct Active<'a> {
     passed: PassedFrames,
     /// Whether the host is shown the caller's pace — [`Connect::paced`].
     caller_paced: bool,
+    output: OutputPacing,
     /// Network detection answered at the caller's pace while it is passed frames.
     paced: Paced,
     /// When a session that passes the pipeline ends unless the host has confirmed
@@ -1585,6 +1586,7 @@ impl<'a> Active<'a> {
             }),
             passed: PassedFrames::default(),
             caller_paced: config.paced,
+            output: OutputPacing::default(),
             paced: Paced::default(),
             pipeline_due: config.egfx.then(|| Instant::now() + PIPELINE_WAIT),
             bitmaps_dropped: false,
@@ -1655,6 +1657,8 @@ impl<'a> Active<'a> {
                         self.send(Event::HostSilent(silent)).await;
                     }
                 }
+                () = tokio::time::sleep_until(self.output.resume_at.unwrap_or_else(Instant::now)),
+                    if self.output.resume_at.is_some() => self.resume_output().await?,
                 // A host that has not started the pipeline: see `PIPELINE_WAIT`.
                 () = tokio::time::sleep_until(self.pipeline_due.unwrap_or_else(Instant::now)),
                     if self.pipeline_due.is_some() => {
@@ -1869,6 +1873,9 @@ impl<'a> Active<'a> {
                     &mut painted,
                 )?
             };
+            if !painted.is_empty() {
+                self.pause_after_picture().await?;
+            }
             for rect in painted.drain(..) {
                 self.paint(rect);
             }
@@ -2133,6 +2140,7 @@ impl<'a> Active<'a> {
                     self.send(Event::Graphics { wrapped, frame }).await;
                     if frame.is_some() {
                         self.send(Event::Frame).await;
+                        self.pause_after_picture().await?;
                     }
                 }
                 // A streamed pipeline's frame, handed on whole at its end, with
@@ -2152,6 +2160,7 @@ impl<'a> Active<'a> {
                     self.passed.handed(bytes, Some(frame), Instant::now());
                     self.send(Event::Video { units, frame }).await;
                     self.send(Event::Frame).await;
+                    self.pause_after_picture().await?;
                 }
                 gfx::Update::Mapped { surface, rect } => {
                     self.send(Event::Surface {
@@ -2607,6 +2616,11 @@ impl<'a> Active<'a> {
                     match other {
                         Command::Shutdown => return Ok(true),
                         Command::Refresh => self.refresh().await?,
+                        Command::Background(hidden) => {
+                            if self.output.visibility(hidden, self.share.suppress_output) {
+                                self.resume_output().await?;
+                            }
+                        }
                         Command::Keyframe => self.keyframe().await?,
                         Command::Resize { sizes, scales } => {
                             self.pending_resize = Some((sizes, scales));
@@ -2674,6 +2688,23 @@ impl<'a> Active<'a> {
         self.write_channel(clipboard, &pdu).await
     }
 
+    async fn pause_after_picture(&mut self) -> Result<()> {
+        if self.output.pause(Instant::now()) {
+            self.write_io(&desktop::suppress(self.user, self.share.id, None))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn resume_output(&mut self) -> Result<()> {
+        if self.output.resume_at.take().is_some() {
+            let size = (narrow(self.share.width), narrow(self.share.height));
+            self.write_io(&desktop::suppress(self.user, self.share.id, Some(size)))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Ask the server to paint the whole desktop again, by whichever means it said
     /// it would answer. A server that offers neither is asked for nothing.
     async fn refresh(&mut self) -> Result<()> {
@@ -2681,6 +2712,7 @@ impl<'a> Active<'a> {
         if width == 0 || height == 0 {
             return Ok(());
         }
+        self.output.resume_at = None;
         let pdus = desktop::repaint(
             self.user,
             self.share.id,
@@ -2902,9 +2934,49 @@ fn narrow(v: u32) -> u16 {
     u16::try_from(v).unwrap_or(u16::MAX)
 }
 
+// 等到有新画面才暂停本路，静止桌面无需反复要求全屏重绘。定时恢复不依赖浏览器回执。
+#[derive(Default)]
+struct OutputPacing {
+    background: bool,
+    resume_at: Option<Instant>,
+}
+
+impl OutputPacing {
+    // 只对协商支持的服务端控流。前台必须在本轮清掉待恢复状态，不等定时器。
+    fn visibility(&mut self, hidden: bool, supported: bool) -> bool {
+        self.background = hidden && supported;
+        !self.background && self.resume_at.is_some()
+    }
+
+    fn pause(&mut self, now: Instant) -> bool {
+        if !self.background || self.resume_at.is_some() {
+            return false;
+        }
+        self.resume_at = Some(now + Duration::from_millis(250));
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_output_waits_for_a_picture_and_never_extends_the_pause() {
+        let now = Instant::now();
+        let mut output = OutputPacing::default();
+        assert!(!output.pause(now));
+        assert!(!output.visibility(true, false));
+        assert!(!output.pause(now));
+        assert!(!output.visibility(true, true));
+        assert!(output.resume_at.is_none());
+        assert!(output.pause(now));
+        assert!(!output.visibility(true, true));
+        assert!(!output.pause(now + Duration::from_millis(200)));
+        assert_eq!(output.resume_at, Some(now + Duration::from_millis(250)));
+        assert!(output.visibility(false, true));
+        assert!(!output.pause(now));
+    }
 
     struct NoSink;
 

@@ -208,6 +208,11 @@ struct PaintWindow {
     /// [`Self::carries`].
     carried: std::collections::VecDeque<(Instant, f64)>,
     last_carried: Option<f64>,
+    // 仅 Apple Adaptive 使用。重连时随窗口一起清空，不能继承其他浏览器的速度。
+    standard_fastest: Option<Duration>,
+    standard_single: Option<(Instant, Duration)>,
+    standard_peak: u64,
+    standard_probe_until: Option<Instant>,
 }
 
 /// One rectangle's place in a [`PaintWindow`], given back when it is painted.
@@ -240,8 +245,7 @@ impl PaintWindow {
         }
     }
 
-    /// The bound at `now`.
-    fn bound(&mut self, now: Instant) -> u64 {
+    fn recent_rate(&mut self, now: Instant) -> f64 {
         while self
             .rates
             .front()
@@ -249,16 +253,69 @@ impl PaintWindow {
         {
             self.rates.pop_front();
         }
-        let rate = self.rates.iter().map(|(_, rate)| *rate).fold(0.0, f64::max);
+        self.rates.iter().map(|(_, rate)| *rate).fold(0.0, f64::max)
+    }
+
+    fn bound(&mut self, now: Instant) -> u64 {
+        let rate = self.recent_rate(now);
+        self.measured_bound(rate)
+    }
+
+    fn measured_bound(&self, rate: f64) -> u64 {
         let trip = self.shortest.unwrap_or_default();
         // In range by the clamp, so the cast cannot truncate anything kept.
         ((AHEAD_GAIN * rate * trip.as_secs_f64()) as u64).clamp(AHEAD, AHEAD_MOST)
     }
 
+    // 静止或后台低频拉取会让一秒内的速率样本过期。此时单个增量可能占满窗口，
+    // 逐个等待确认又使速率无法回升。只在已清空的窗口短暂试用本连接验证过的额度。
+    fn standard_bound(&mut self, now: Instant) -> u64 {
+        let rate = self.recent_rate(now);
+        // 解锁后的大矩形可能始终等不到 4 KiB 以下的样本。用已确认的最短耗时
+        // 估算启动额度，多留半个往返的余量，避免轻微抖动使第二个矩形一直发不出。
+        // 单次首屏传输不能证明持续吞吐，至少等两次真实确认。
+        let trip = if self.rates.len() >= 2 {
+            self.shortest.or(self.standard_fastest).unwrap_or_default()
+        } else {
+            Duration::ZERO
+        };
+        // 锁屏小包的最短往返可能远低于解锁后的大矩形。只采信独占窗口的
+        // 大矩形，不把排队时间当成链路距离。近期样本过期后回到原估算。
+        let mut seconds = trip.min(Duration::from_millis(150)).as_secs_f64();
+        if !trip.is_zero()
+            && let Some((at, single)) = self.standard_single
+            && now.duration_since(at) <= RATE_SPAN
+        {
+            seconds = seconds.max(single.min(Duration::from_millis(200)).as_secs_f64());
+        }
+        let ramp = ((AHEAD_GAIN + 0.5) * rate * seconds) as u64;
+        let measured = self
+            .measured_bound(rate)
+            .max(ramp.min(u64::from(QUEUE_BUDGET)));
+        let idle = self.ahead == 0
+            && self
+                .painted_at
+                .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(100));
+        if idle {
+            self.standard_probe_until = Some(now + Duration::from_millis(300));
+        }
+        if self.standard_probe_until.is_some_and(|end| now >= end) {
+            self.standard_probe_until = None;
+            self.standard_peak = 0;
+        }
+        self.standard_peak = self
+            .standard_peak
+            .max(measured.min(u64::from(QUEUE_BUDGET)));
+        if self.standard_probe_until.is_some() {
+            return measured.max(self.standard_peak);
+        }
+        measured
+    }
+
     /// A rectangle of `bytes` is to be sent: its ticket where there is room. As much
     /// of the bound as there is at most, so one larger than it goes alone.
     fn take(&mut self, bytes: u64, now: Instant) -> Option<PaintTicket> {
-        let bound = self.bound(now);
+        let bound = self.standard_bound(now);
         let taken = bytes.clamp(1, bound);
         (self.ahead + taken <= bound).then(|| self.ticket(taken, bytes, now))
     }
@@ -339,7 +396,13 @@ impl PaintWindow {
         let trip = now
             .duration_since(ticket.passed)
             .max(Duration::from_millis(1));
+        if self.shortest.is_none() {
+            self.standard_fastest = Some(self.standard_fastest.map_or(trip, |old| old.min(trip)));
+        }
         let (before, since) = ticket.painted_before;
+        if ticket.bytes > TRIP_BYTES && self.ahead == 0 && self.painted - before == ticket.bytes {
+            self.standard_single = Some((now, trip));
+        }
         let span = now.duration_since(since).max(trip);
         self.rates
             .push_back((now, (self.painted - before) as f64 / span.as_secs_f64()));
@@ -2427,6 +2490,104 @@ mod tests {
 
         // A second with nothing painted, and the floor again.
         assert_eq!(window.bound(at(2000)), AHEAD);
+    }
+
+    #[test]
+    fn standard_resumes_after_sparse_or_idle_updates_without_freeing_tickets() {
+        for background in [false, true] {
+            let start = Instant::now();
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            let mut window = PaintWindow::default();
+            let small = window.take(1024, at(0)).unwrap();
+            window.painted(small, at(90));
+            let large = window.take(300_000, at(90)).unwrap();
+            window.painted(large, at(200));
+            let last = window.take(46_000, at(200)).unwrap();
+            window.painted(last, at(310));
+            if background {
+                for ms in (450..6200).step_by(250) {
+                    let ticket = window.take(46_000, at(ms)).unwrap();
+                    window.painted(ticket, at(ms + 110));
+                }
+            }
+            assert!(window.bound(at(6500)) < 46_000);
+            for i in 0..7 {
+                assert!(window.take(46_000, at(6500 + i * 17)).is_some());
+            }
+            // 无确认时按期收回探测额度，但已发批次必须等原有确认。
+            assert!(window.take(1, at(6800)).is_none());
+            assert_eq!(window.ahead, 7 * 46_000);
+        }
+    }
+
+    #[test]
+    fn standard_starts_on_large_updates_and_keeps_the_slow_path_bounded() {
+        for lock_screen in [false, true] {
+            let mut window = PaintWindow::default();
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            if lock_screen {
+                let small = window.take(256, start).unwrap();
+                window.painted(small, at(96));
+            }
+            for ms in [2000, 2110] {
+                let first = window.take(46_000, at(ms)).unwrap();
+                window.painted(first, at(ms + 110));
+            }
+            assert!(window.take(46_000, at(2220)).is_some());
+            assert!(window.take(46_000, at(2237)).is_some());
+            assert!(window.take(46_000, at(2254)).is_none());
+            assert!(window.bound(at(2254)) < 92_000);
+        }
+        let mut slow = PaintWindow::default();
+        let now = Instant::now();
+        let large = slow.take(46_000, now).unwrap();
+        assert!(slow.take(1, now).is_none());
+        let later = now + Duration::from_secs(1);
+        slow.painted(large, later);
+        assert_eq!(slow.standard_bound(later), AHEAD);
+        slow.attach(2);
+        assert!(slow.standard_fastest.is_none());
+    }
+
+    #[test]
+    fn standard_recovers_when_large_paints_take_longer_than_lock_screen_paints() {
+        let mut w = PaintWindow::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let lock = w.take(512, start).unwrap();
+        w.painted(lock, at(96));
+        for ms in [1400, 1555] {
+            let picture = w.take(66_000, at(ms)).unwrap();
+            w.painted(picture, at(ms + 155));
+        }
+        let first = w.take(66_000, at(1710)).unwrap();
+        let next = w.take(66_000, at(1727)).unwrap();
+        assert!(w.take(66_000, at(1744)).is_none());
+        w.painted(first, at(1920));
+        w.painted(next, at(1940));
+        assert_eq!(
+            w.standard_single,
+            Some((at(1710), Duration::from_millis(155)))
+        );
+        assert_eq!(w.bound(at(3000)), AHEAD);
+        w.attach(2);
+        assert!(w.standard_single.is_none());
+    }
+
+    #[test]
+    fn standard_probe_is_bounded_and_attachment_local() {
+        let mut window = PaintWindow::default();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        window.shortest = Some(Duration::from_millis(50));
+        window.rates.push_back((start, 100_000_000.0));
+        window.standard_bound(start);
+        window.painted_at = Some(start);
+        assert_eq!(window.standard_bound(later), u64::from(QUEUE_BUDGET));
+        assert_eq!(window.bound(later), AHEAD);
+        window.attach(1);
+        assert_eq!(window.standard_bound(later), AHEAD);
     }
 
     /// A round of tiles is taken while there is room under the bound, and what it
