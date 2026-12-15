@@ -174,7 +174,7 @@ struct PaintWindow {
     /// The shortest round trip so far of a rectangle no larger than [`TRIP_BYTES`].
     shortest: Option<Duration>,
     // 仅 Apple Adaptive 使用。重连时随窗口一起清空，不能继承其他浏览器的速度。
-    standard_fastest: Option<Duration>,
+    standard_large_min: Option<Duration>,
     standard_single: Option<(Instant, Duration)>,
     standard_peak: u64,
     standard_probe_until: Option<Instant>,
@@ -236,16 +236,17 @@ impl PaintWindow {
     // 逐个等待确认又使速率无法回升。只在已清空的窗口短暂试用本连接验证过的额度。
     fn standard_bound(&mut self, now: Instant) -> u64 {
         let rate = self.recent_rate(now);
-        // 解锁后的大矩形可能始终等不到 4 KiB 以下的样本。用已确认的最短耗时
-        // 估算启动额度，多留半个往返的余量，避免轻微抖动使第二个矩形一直发不出。
+        // 锁屏小包和视频大包的往返时间可能不同。各取历史最短值，避免单次排队
+        // 放大额度。只对 Adaptive 使用大包样本，且正常估算最多按 150 ms 计算。
         // 单次首屏传输不能证明持续吞吐，至少等两次真实确认。
         let trip = if self.rates.len() >= 2 {
-            self.shortest.or(self.standard_fastest).unwrap_or_default()
+            self.shortest
+                .max(self.standard_large_min)
+                .unwrap_or_default()
         } else {
             Duration::ZERO
         };
-        // 锁屏小包的最短往返可能远低于解锁后的大矩形。只采信独占窗口的
-        // 大矩形，不把排队时间当成链路距离。近期样本过期后回到原估算。
+        // 独占窗口的大包可以短暂修正过去的低时延，近期样本过期后回到原估算。
         let mut seconds = trip.min(Duration::from_millis(150)).as_secs_f64();
         if !trip.is_zero()
             && let Some((at, single)) = self.standard_single
@@ -257,6 +258,10 @@ impl PaintWindow {
         let measured = self
             .measured_bound(rate)
             .max(ramp.min(u64::from(QUEUE_BUDGET)));
+        // 没有小包测速时，512 KiB 只够约六个 76 KB 的更新。让已验证的
+        // 吞吐覆盖一次大包往返和抖动。只调整在途确认额度，发送队列与空闲探测不扩容。
+        let flight = (1.5 * rate * seconds) as u64;
+        let measured = measured.max(flight.min(1024 * 1024));
         let idle = self.ahead == 0
             && self
                 .painted_at
@@ -321,8 +326,9 @@ impl PaintWindow {
         let trip = now
             .duration_since(ticket.passed)
             .max(Duration::from_millis(1));
-        if self.shortest.is_none() {
-            self.standard_fastest = Some(self.standard_fastest.map_or(trip, |old| old.min(trip)));
+        if ticket.bytes > TRIP_BYTES {
+            self.standard_large_min =
+                Some(self.standard_large_min.map_or(trip, |old| old.min(trip)));
         }
         let (before, since) = ticket.painted_before;
         if ticket.bytes > TRIP_BYTES && self.ahead == 0 && self.painted - before == ticket.bytes {
@@ -2379,7 +2385,7 @@ mod tests {
         slow.painted(large, later);
         assert_eq!(slow.standard_bound(later), AHEAD);
         slow.attach(2);
-        assert!(slow.standard_fastest.is_none());
+        assert!(slow.standard_large_min.is_none());
     }
 
     #[test]
@@ -2405,6 +2411,40 @@ mod tests {
         assert_eq!(w.bound(at(3000)), AHEAD);
         w.attach(2);
         assert!(w.standard_single.is_none());
+    }
+
+    #[test]
+    fn standard_keeps_a_long_link_busy_with_or_without_lock_screen_samples() {
+        for small in [false, true] {
+            let mut window = PaintWindow::default();
+            let start = Instant::now();
+            if small {
+                let lock = window.take(512, start).unwrap();
+                window.painted(lock, start + Duration::from_millis(60));
+            }
+            // 两秒静止后以 17 ms 的节奏提交大块。确认固定在 155 ms 后，
+            // 需要十个在途更新才能维持节奏，不允许提前释放任何额度。
+            let mut pending = std::collections::VecDeque::new();
+            for frame in 0..300 {
+                let now = start + Duration::from_millis(2000 + frame * 17);
+                if pending.front().is_some_and(|(due, _)| *due <= now) {
+                    let (due, ticket) = pending.pop_front().unwrap();
+                    window.painted(ticket, due);
+                }
+                let ticket = window.take(76_000, now);
+                if frame >= 150 {
+                    assert!(ticket.is_some(), "frame {frame}, lock {small}");
+                }
+                if let Some(ticket) = ticket {
+                    pending.push_back((now + Duration::from_millis(155), ticket));
+                }
+            }
+            assert_eq!(pending.len(), 10);
+            assert_eq!(window.ahead, 760_000);
+            let later = start + Duration::from_secs(10);
+            assert!(window.take(1, later).is_none());
+            assert_eq!(window.standard_bound(later), AHEAD);
+        }
     }
 
     #[test]
