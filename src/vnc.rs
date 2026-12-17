@@ -5509,6 +5509,8 @@ async fn read_loop<R: AsyncRead + Unpin>(
             // Only between complete messages, including when the desktop is idle.
             () = tokio::time::sleep_until(stats_since + Duration::from_secs(1)), if adaptive => {
                 let now = tokio::time::Instant::now();
+                #[cfg(unix)]
+                crate::encode::pressure::report();
                 sink.msg(ServerMsg::ArdFrameStats {
                     frames: std::mem::take(&mut frames),
                     elapsed_ms: (now - stats_since).as_millis() as u64,
@@ -9288,17 +9290,22 @@ async fn set_background(
         vnc_apple::PUSH_INTERVAL_STANDARD_US
     };
     let mut uplink = uplink.lock().await;
-    let size = {
+    let (size, adaptive) = {
         let mut d = desktop.lock().unwrap();
         if d.standard.is_none() || d.media_stream || d.push_interval_us == interval {
             return Ok(());
         }
         d.push_interval_us = interval;
-        d.poll_size()
+        (d.poll_size(), d.standard == Some(StandardQuality::Adaptive))
     };
     uplink
         .send(&vnc_apple::auto_framebuffer_update(interval, size))
-        .await
+        .await?;
+    // 同一把写锁下恢复推送并请求现有区域的增量，不等后台轮询，也不强制全屏重传。
+    if !hidden && adaptive {
+        uplink.send(&update_request(true, size)).await?;
+    }
+    Ok(())
 }
 
 /// The interval a session arms the Mac's unasked updates with: High
@@ -10711,18 +10718,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn visibility_only_changes_standard_mac_push_interval() {
+    async fn visibility_resumes_adaptive_with_one_incremental_request() {
         let (uplink, sent) = test_uplink();
         let size = (64, 32);
         let desktop = shared_desktop(size, None, None);
         set_background(&uplink, &desktop, true).await.unwrap();
         assert!(written(&sent).is_empty());
         desktop.lock().unwrap().standard = Some(StandardQuality::Adaptive);
-        for hidden in [true, true, false] {
+        for hidden in [true, true, false, false] {
             set_background(&uplink, &desktop, hidden).await.unwrap();
         }
         let mut expected = vnc_apple::auto_framebuffer_update(u32::MAX, size);
         expected.extend(vnc_apple::auto_framebuffer_update(0, size));
+        expected.extend(update_request(true, size));
         assert_eq!(written(&sent), expected);
         assert_eq!(desktop.lock().unwrap().push_interval_us, 0);
     }

@@ -39,6 +39,8 @@ use crate::wire::MAX_BATCH_BYTES;
 /// serial with each other, and the control messages between them.
 const ENCODE_DEPTH: usize = 16;
 
+pub mod pressure;
+
 /// Bytes allowed between an engine and the browser's socket.
 ///
 /// Every queue on that path is bounded by *messages* — [`ENCODE_DEPTH`] here,
@@ -210,7 +212,7 @@ struct PaintWindow {
     last_carried: Option<f64>,
     // 仅 Apple Adaptive 使用。重连时随窗口一起清空，不能继承其他浏览器的速度。
     standard_large_min: Option<Duration>,
-    standard_single: Option<(Instant, Duration)>,
+    standard_single: Option<(Instant, Duration, u64)>,
     standard_peak: u64,
     standard_probe_until: Option<Instant>,
 }
@@ -283,11 +285,20 @@ impl PaintWindow {
         };
         // 独占窗口的大包可以短暂修正过去的低时延，近期样本过期后回到原估算。
         let mut seconds = trip.min(Duration::from_millis(150)).as_secs_f64();
+        let mut pair = 0;
         if !trip.is_zero()
-            && let Some((at, single)) = self.standard_single
+            && let Some((at, single, bytes)) = self.standard_single
             && now.duration_since(at) <= RATE_SPAN
         {
             seconds = seconds.max(single.min(Duration::from_millis(200)).as_secs_f64());
+            // 解锁前的静止时间会拉低速率。独占大批次已及时确认时，只在下一个
+            // 往返内试发两份同等大小的数据，不把这次试探当成可复用的峰值。
+            if bytes > u64::from(QUEUE_BUDGET) / 2
+                && single <= Duration::from_millis(150)
+                && now.duration_since(at) < single
+            {
+                pair = 2 * bytes.min(u64::from(QUEUE_BUDGET));
+            }
         }
         let ramp = ((AHEAD_GAIN + 0.5) * rate * seconds) as u64;
         let measured = self
@@ -312,15 +323,16 @@ impl PaintWindow {
             .standard_peak
             .max(measured.min(u64::from(QUEUE_BUDGET)));
         if self.standard_probe_until.is_some() {
-            return measured.max(self.standard_peak);
+            return measured.max(self.standard_peak).max(pair);
         }
-        measured
+        measured.max(pair)
     }
 
     /// A rectangle of `bytes` is to be sent: its ticket where there is room. As much
     /// of the bound as there is at most, so one larger than it goes alone.
     fn take(&mut self, bytes: u64, now: Instant) -> Option<PaintTicket> {
         let bound = self.standard_bound(now);
+        pressure::budget(bound, self.ahead);
         let taken = bytes.clamp(1, bound);
         (self.ahead + taken <= bound).then(|| self.ticket(taken, bytes, now))
     }
@@ -407,7 +419,7 @@ impl PaintWindow {
         }
         let (before, since) = ticket.painted_before;
         if ticket.bytes > TRIP_BYTES && self.ahead == 0 && self.painted - before == ticket.bytes {
-            self.standard_single = Some((now, trip));
+            self.standard_single = Some((now, trip, ticket.bytes));
         }
         let span = now.duration_since(since).max(trip);
         self.rates
@@ -458,14 +470,19 @@ impl PaintAhead {
     }
 
     async fn acquire(&self, bytes: u64) -> PaintTicket {
+        let mut blocked = None;
         loop {
             // Enabled before the look, so a painting between the two is not missed.
             let room = self.room.notified();
             tokio::pin!(room);
             room.as_mut().enable();
             if let Some(ticket) = self.window().take(bytes, Instant::now()) {
+                if let Some(start) = blocked {
+                    pressure::BYTES.record(micros(start));
+                }
                 return ticket;
             }
+            blocked.get_or_insert_with(Instant::now);
             room.await;
         }
     }
@@ -2527,6 +2544,26 @@ mod tests {
     }
 
     #[test]
+    fn unlock_uses_a_confirmed_exclusive_burst_without_queuing_a_third() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut window = PaintWindow::default();
+        let lock = window.take(512, at(0)).unwrap();
+        window.painted(lock, at(90));
+        let first = window.take(310_000, at(500)).unwrap();
+        assert!(window.take(307_000, at(510)).is_none());
+        window.painted(first, at(620));
+        let next = window.take(307_000, at(621)).unwrap();
+        let last = window.take(299_000, at(622)).unwrap();
+        assert!(window.take(310_000, at(623)).is_none());
+        assert!(window.take(1, at(810)).is_none());
+        window.painted(next, at(820));
+        window.painted(last, at(822));
+        window.attach(2);
+        assert_eq!(window.standard_bound(at(830)), AHEAD);
+    }
+
+    #[test]
     fn standard_starts_on_large_updates_and_keeps_the_slow_path_bounded() {
         for lock_screen in [false, true] {
             let mut window = PaintWindow::default();
@@ -2574,7 +2611,7 @@ mod tests {
         w.painted(next, at(1940));
         assert_eq!(
             w.standard_single,
-            Some((at(1710), Duration::from_millis(155)))
+            Some((at(1710), Duration::from_millis(155), 66_000))
         );
         assert_eq!(w.bound(at(3000)), AHEAD);
         w.attach(2);

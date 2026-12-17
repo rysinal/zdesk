@@ -343,6 +343,7 @@ const BASELINE_WINDOW: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct PaintTracker {
     apple_adaptive: bool,
+    via_gateway: bool,
     pending: VecDeque<PendingPaint>,
     /// Where this attachment's verdict about the link is published for the
     /// encoders — see [`LinkFeedback`]. `None` in tests that only assert the
@@ -397,6 +398,8 @@ impl PaintTracker {
     fn publishing(feedback: Arc<LinkFeedback>) -> Self {
         Self {
             feedback: Some(feedback),
+            #[cfg(unix)]
+            via_gateway: crate::encode::pressure::via_gateway(),
             ..Self::default()
         }
     }
@@ -470,7 +473,10 @@ impl PaintTracker {
         let (sequence, ping) = payload.split_at(4);
         let sequence = u32::from_le_bytes(sequence.try_into().expect("four bytes"));
         let ping = u32::from_le_bytes(ping.try_into().expect("four bytes"));
-        self.received_through(sequence);
+        // 私有连接的 Pong 只到本机网关。不能提前归还队列额度或启动浏览器静默宽限。
+        if !(self.apple_adaptive && self.via_gateway) {
+            self.received_through(sequence);
+        }
         let now = Instant::now();
         if let Some(answered) = self.pinged.iter().position(|(sent, _)| *sent == ping) {
             let (_, at) = self.pinged[answered];
@@ -547,6 +553,9 @@ impl PaintTracker {
     /// the heartbeat's own pings are seconds apart, and a client that is only
     /// silent should cost the grace, not the grace and a heartbeat interval.
     fn probe(&mut self) -> Option<u32> {
+        if self.apple_adaptive && self.via_gateway {
+            return None;
+        }
         let newest = self.pending.back()?.sequence;
         if self.holds_what_it_owes().is_some() || self.probed >= newest {
             return None;
@@ -733,7 +742,7 @@ where
         // Registered before the check, so an acknowledgment or a pong landing in
         // between is a wakeup this loop still sees rather than one it slept through.
         let room = room.notified();
-        let (overdue_at, probe) = {
+        let (overdue_at, probe, count_limit) = {
             let mut paint = paint.lock().unwrap();
             if paint.admits_a_batch() {
                 return Ok(if waited {
@@ -742,9 +751,14 @@ where
                     Admission::Immediate
                 });
             }
-            (paint.overdue_at(parked), paint.probe())
+            (
+                paint.overdue_at(parked),
+                paint.probe(),
+                paint.in_flight() >= PAINT_WINDOW,
+            )
         };
         waited = true;
+        let start = Instant::now();
         if let Some(sequence) = probe {
             // Behind everything owed, so its pong is the client saying it has it all.
             let payload = paint.lock().unwrap().pinged(sequence);
@@ -761,6 +775,12 @@ where
             _ = heartbeat.tick() => ws_tx.send(ping(paint)).await?,
             () = overdue => return Ok(Admission::PastWindow),
         }
+        let counter = if count_limit {
+            &crate::encode::pressure::COUNT
+        } else {
+            &crate::encode::pressure::LAG
+        };
+        counter.record(start.elapsed().as_micros() as u64);
     }
 }
 
@@ -2109,6 +2129,24 @@ mod tests {
         let media = Query::<WsParams>::try_from_uri(&"/ws/audio?session=t".parse::<Uri>().unwrap())
             .expect("the media sockets carry the token alone");
         assert_eq!(media.0.session.as_deref(), Some("t"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn private_adaptive_pong_cannot_confirm_browser_receipt() {
+        let mut paint = PaintTracker {
+            apple_adaptive: true,
+            via_gateway: true,
+            ..PaintTracker::default()
+        };
+        paint.sent(1, Vec::new());
+        let ping = paint.pinged(1);
+        paint.ponged(&ping);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(paint.holds_what_it_owes().is_none());
+        assert!(paint.overdue_at(Instant::now()).is_none());
+        assert!(!paint.admits_a_batch());
+        paint.acknowledge(1, 0, 0);
+        assert!(paint.admits_a_batch());
     }
 
     #[tokio::test(start_paused = true)]
