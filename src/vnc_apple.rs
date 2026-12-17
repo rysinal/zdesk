@@ -449,6 +449,9 @@ pub enum Momentum {
     Ended = 3,
 }
 
+/// The points macOS counts as a line.
+pub(crate) const POINTS_PER_LINE: i32 = 10;
+
 /// A scroll, as the scroll-wheel event of Apple's second event message (`0x17`,
 /// kind 11): a distance on both axes, which the wheel bits of the pointer mask
 /// cannot say and have no horizontal axis for at all.
@@ -457,9 +460,8 @@ pub enum Momentum {
 /// the DOM counts them; the Mac counts a scroll up and to the left as positive,
 /// so both go out negated. The agent copies each field into the `CGEvent` it
 /// posts: the distance as the point delta, a tenth of it as the line delta an
-/// older application reads, and the continuous flag that makes the point delta
-/// the one that counts. `phase` places it in a trackpad's gesture, or in none,
-/// and `momentum` in the coasting after one.
+/// older application reads. Only a glide or its momentum is continuous.
+/// `phase` places it in a gesture and `momentum` in the coasting after one.
 /// See docs/apple-vnc-889.md, "A Mac scrolls by a distance".
 pub fn scroll_wheel(
     (dx, dy): (i32, i32),
@@ -467,8 +469,6 @@ pub fn scroll_wheel(
     phase: Phase,
     momentum: Momentum,
 ) -> Vec<u8> {
-    /// The points macOS counts as a line.
-    const POINTS_PER_LINE: i32 = 10;
     /// `kCGScrollWheelEventIsContinuous`, as the message's flag for it.
     const CONTINUOUS: u32 = 0x02;
     let axes = [-dx, -dy, 0];
@@ -495,7 +495,13 @@ pub fn scroll_wheel(
     msg.extend_from_slice(&(momentum as u32).to_be_bytes());
     // Scroll count: a browser reports none.
     msg.extend_from_slice(&[0; 4]);
-    msg.extend_from_slice(&CONTINUOUS.to_be_bytes());
+    // 滚轮没有手势阶段，不能让远端把它解释成没有结束事件的连续滑动。
+    let flags = if phase == Phase::None && momentum == Momentum::None {
+        0
+    } else {
+        CONTINUOUS
+    };
+    msg.extend_from_slice(&flags.to_be_bytes());
     msg.extend_from_slice(&x.to_be_bytes());
     msg.extend_from_slice(&y.to_be_bytes());
     msg

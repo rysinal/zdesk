@@ -8644,13 +8644,12 @@ impl Wheel {
     const LINE_PX: f32 = 16.0;
     /// A `page` delta, in lines: a screenful, which is what the DOM means by it.
     const PAGE_LINES: f32 = 20.0;
-    /// The distance a `notch` delta is worth: what Chromium reports for a mouse
-    /// notch, so a notch costs an Apple target what its pixels did.
+    /// Pixel budget of a held notch, independent of the target.
     const NOTCH_PX: f32 = 100.0;
     /// The lines a notch is: the three a desktop scrolls by default, which is
     /// what a browser reporting lines counts.
     const NOTCH_LINES: f32 = 3.0;
-    /// The most one event may spend on a `wlshare` target, in notches.
+    /// The most one event may spend on Apple or `wlshare`, in notches.
     const MAX_NOTCHES: f32 = 5.0;
     /// The most one event may spend, in pixels of intent: a single absurd delta —
     /// a flick, or a client that reports a whole document — must not turn into
@@ -8851,9 +8850,16 @@ impl Wheel {
                     WheelUnit::Pixel => (0.0, dy),
                     _ => (dx, dy),
                 };
+                // Mac 的离散滚动读行数。直接换算浏览器的 100 像素会把一格放大成十行。
+                let (points, limit) = if unit == WheelUnit::Notch {
+                    let step = Self::NOTCH_LINES * vnc_apple::POINTS_PER_LINE as f32;
+                    (step, Self::MAX_NOTCHES * step)
+                } else {
+                    (Self::pixels(1.0, unit), Self::MAX_PX)
+                };
                 (
-                    Self::spend(&mut pending.0, px(dx), Self::MAX_PX),
-                    Self::spend(&mut pending.1, px(dy), Self::MAX_PX),
+                    Self::spend(&mut pending.0, dx * points, limit),
+                    Self::spend(&mut pending.1, dy * points, limit),
                 )
             }
             Self::Wlshare { pending, notches } => {
@@ -12764,9 +12770,8 @@ mod tests {
             &[0xFF, 0xFC, 0x00, 0x00, 0x00, 0x02, 0x80, 0x00, 0, 0, 0, 0],
             // Points.
             &[0xFF, 0xFF, 0xFF, 0xD8, 0x00, 0x00, 0x00, 0x19, 0, 0, 0, 0],
-            // No phase, no momentum, no count; continuous.
-            &[0; 12],
-            &[0, 0, 0, 2],
+            // No phase, momentum, count or continuous flag for a wheel.
+            &[0; 16],
             &[0x01, 0x90, 0x01, 0x2C],
         ];
         assert_eq!(*msg, expected.concat());
@@ -12864,6 +12869,7 @@ mod tests {
         assert_eq!(sent[sent.len() - 2][7], 2, "the series' end before it");
         assert_eq!(phases(&sent), [4, 0]);
         assert_eq!(momentum(&sent), [0, 1]);
+        assert_eq!(&scrolls(&sent)[1][50..54], &2u32.to_be_bytes());
         let vertical = i32::from_be_bytes(scrolls(&sent)[1][30..34].try_into().unwrap());
         assert_eq!(vertical, 0, "held to the swipe's axis");
         assert_eq!(momentum(&send(&mut wheel, coast(10.0, 0.0))), [2]);
@@ -12998,8 +13004,23 @@ mod tests {
         };
         let sent = send(&mut wheel, notch.clone());
         assert_eq!(phases(&sent), [4, 0]);
+        let events = scrolls(&sent);
+        assert_eq!(&events[0][50..54], &2u32.to_be_bytes());
+        assert_eq!(&events[1][50..54], &[0; 4], "a notch is not continuous");
+        assert_eq!(&events[1][10..12], &(-3i16).to_be_bytes());
+        assert!(wheel.gesture_ends().is_none());
         assert_eq!(&scrolls(&sent)[0][8..38], &[0; 30], "the end moves nothing");
         assert_eq!(phases(&send(&mut wheel, notch)), [0]);
+        let up = send(
+            &mut wheel,
+            ClientMsg::Wheel {
+                dx: 0.0,
+                dy: -2.0,
+                unit: WheelUnit::Notch,
+            },
+        );
+        assert_eq!(&up[0][10..12], &6i16.to_be_bytes());
+        assert_eq!(&up[0][38..54], &[0; 16]);
 
         assert_eq!(phases(&send(&mut wheel, glide(2.0))), [1]);
         let sent = send(
