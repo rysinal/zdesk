@@ -1562,6 +1562,10 @@ pub struct MosaicRegion {
 /// post-login state it is in — the target picker, or a live desktop.
 #[derive(Debug, Clone)]
 pub enum ServerMsg {
+    RdpFrameStats {
+        frames: u32,
+        elapsed_ms: u64,
+    },
     ArdFrameStats {
         frames: u32,
         elapsed_ms: u64,
@@ -2039,6 +2043,11 @@ pub enum WireFrame {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum ControlMsg<'a> {
+    RdpFrameStats {
+        frames: u32,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: u64,
+    },
     ArdFrameStats {
         frames: u32,
         #[serde(rename = "elapsedMs")]
@@ -2236,6 +2245,7 @@ impl ServerMsg {
                 | ServerMsg::GraphicsView { .. }
                 | ServerMsg::Standard(_)
                 | ServerMsg::StandardStart { .. }
+                | ServerMsg::RdpFrameStats { .. }
                 | ServerMsg::ArdFrameStats { .. }
                 | ServerMsg::Tile(_)
                 | ServerMsg::TilesStart { .. }
@@ -2267,6 +2277,12 @@ impl ServerMsg {
     /// caller sending one on its own.
     pub fn text_frame(&self) -> Option<String> {
         Some(match self {
+            ServerMsg::RdpFrameStats { frames, elapsed_ms } => {
+                control(&ControlMsg::RdpFrameStats {
+                    frames: *frames,
+                    elapsed_ms: *elapsed_ms,
+                })
+            }
             ServerMsg::ArdFrameStats { frames, elapsed_ms } => {
                 control(&ControlMsg::ArdFrameStats {
                     frames: *frames,

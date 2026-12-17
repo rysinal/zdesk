@@ -1836,6 +1836,8 @@ async fn active_loop(
     // of a passed pipeline's network detection, and the tick that says it on a
     // desktop that draws nothing: the host keeps measuring a still one.
     let mut told_distance = None;
+    let mut frame_runs = 0u32;
+    let mut since = Instant::now();
     let mut distance_tick = tokio::time::interval(DISTANCE_CHECK);
     distance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The display shown in a tab of its own, while *All Displays* is chosen and its
@@ -1983,7 +1985,16 @@ async fn active_loop(
 
         tokio::select! {
             // Nothing to do here: the turn is what says the distance, above.
-            _ = distance_tick.tick(), if pass_graphics => {}
+            _ = distance_tick.tick(), if pass_graphics => {
+                let elapsed = since.elapsed();
+                if elapsed >= DISTANCE_CHECK {
+                    sink.msg(ServerMsg::RdpFrameStats {
+                        frames: std::mem::take(&mut frame_runs),
+                        elapsed_ms: elapsed.as_millis() as u64,
+                    }).await?;
+                    since = Instant::now();
+                }
+            }
             event = events.recv() => {
                 let Some(event) = event else {
                     // The client's thread always sends `Ended` before it lets go of
@@ -2037,6 +2048,8 @@ async fn active_loop(
                     // are acknowledged to the host when the browser has painted
                     // it, which is what the host paces its drawing by.
                     Event::Graphics { wrapped, frame } => {
+                        // A graphics message can end multiple frames. Count runs, not display FPS.
+                        frame_runs = frame_runs.saturating_add(u32::from(frame.is_some()));
                         let frame = frame.map(|frame| {
                             let input = input.clone();
                             Painted::new(move || input.frame_composed(frame))
@@ -2049,6 +2062,7 @@ async fn active_loop(
                     // said when the page has painted it, or at once where the
                     // page shows none.
                     Event::Video { units, frame } => {
+                        frame_runs = frame_runs.saturating_add(1);
                         let mut ack = Some({
                             let input = input.clone();
                             Painted::new(move || input.frame_composed(frame))

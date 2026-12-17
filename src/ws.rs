@@ -350,6 +350,7 @@ const BASELINE_WINDOW: Duration = Duration::from_secs(60);
 struct PaintTracker {
     apple_adaptive: bool,
     via_gateway: bool,
+    relayed_rdp: bool,
     pending: VecDeque<PendingPaint>,
     /// Where this attachment's verdict about the link is published for the
     /// encoders — see [`LinkFeedback`]. `None` in tests that only assert the
@@ -452,7 +453,7 @@ impl PaintTracker {
     // 私有 worker 的 WebSocket 对端是本机网关，Pong 没有经过浏览器。
     // 仅为 Apple Adaptive 计入本连接最快的绘制往返，限制慢解码能放宽的额度。
     fn adaptive_distance(&self) -> Duration {
-        if self.apple_adaptive {
+        if self.apple_adaptive || self.relayed_rdp {
             return self.fastest.unwrap_or_default().min(PAINT_LAG_LIMIT);
         }
         Duration::ZERO
@@ -505,7 +506,9 @@ impl PaintTracker {
                 self.recent_round_trips.pop_front();
             }
             self.recent_round_trips.push_back((now, round_trip));
-            if let Some(feedback) = &self.feedback {
+            if !self.relayed_rdp
+                && let Some(feedback) = &self.feedback
+            {
                 let baseline = self.baseline().expect("just recorded");
                 feedback.baseline(u32::try_from(baseline.as_millis()).unwrap_or(u32::MAX));
             }
@@ -598,7 +601,7 @@ impl PaintTracker {
     /// distance allows — see [`KEEPING_UP`].
     fn keeping_up(&self) -> bool {
         let slowest = self.behind().max(self.last_round_trip);
-        let distance = if self.apple_adaptive {
+        let distance = if self.apple_adaptive || self.relayed_rdp {
             self.adaptive_distance()
         } else {
             self.baseline().or(self.fastest).unwrap_or_default()
@@ -686,6 +689,12 @@ impl PaintTracker {
             self.fastest
                 .map_or(round_trip, |fastest| fastest.min(round_trip)),
         );
+        // 本地中继的 Pong 测不到浏览器往返。只用最快的真实绘制确认，避免慢解码持续放大窗口。
+        if self.relayed_rdp
+            && let Some(feedback) = &self.feedback
+        {
+            feedback.baseline(self.adaptive_distance().as_millis() as u32);
+        }
         self.last_round_trip = round_trip;
         let elapsed = u64::try_from(round_trip.as_millis()).unwrap_or(u64::MAX);
         // The worker is strictly ordered, so completing this sequence also
@@ -1549,6 +1558,11 @@ async fn outbound<S>(
                     AttachEvent::Msg(msg) => {
                         if matches!(msg, ServerMsg::StandardStart { .. }) {
                             outbound_paint.lock().unwrap().apple_adaptive = true;
+                        } else if matches!(msg, ServerMsg::Graphics(_))
+                            || matches!(&msg, ServerMsg::Video(unit) if unit.painted.owed())
+                        {
+                            let mut paint = outbound_paint.lock().unwrap();
+                            paint.relayed_rdp = paint.via_gateway;
                         }
                         run.push(msg);
                     }
@@ -2152,6 +2166,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn relayed_rdp_uses_bounded_browser_distance() {
+        let feedback = Arc::new(LinkFeedback::new());
+        let mut paint = PaintTracker::publishing(Arc::clone(&feedback));
+        paint.relayed_rdp = true;
+        paint.sent(1, Vec::new());
+        tokio::time::advance(Duration::from_millis(430)).await;
+        paint.acknowledge(1, 0, 0);
+        assert_eq!(feedback.distance(), Some(PAINT_LAG_LIMIT));
+        paint.sent(2, Vec::new());
+        tokio::time::advance(Duration::from_millis(98)).await;
+        paint.acknowledge(2, 0, 0);
+        let ping = paint.pinged(2);
+        paint.ponged(&ping);
+        assert_eq!(feedback.distance(), Some(Duration::from_millis(98)));
+        paint.sent(3, Vec::new());
+        tokio::time::advance(Duration::from_millis(160)).await;
+        assert!(paint.admits_a_batch());
+        tokio::time::advance(Duration::from_millis(40)).await;
+        assert!(!paint.admits_a_batch());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn private_adaptive_pong_cannot_confirm_browser_receipt() {
         let mut paint = PaintTracker {
             apple_adaptive: true,
@@ -2283,7 +2319,8 @@ mod tests {
             Duration::ZERO,
             "a frame owed alone was held"
         );
-        feedback.handed(Instant::now());
+        // The feedback clock stores microseconds. Make the next handoff strictly later.
+        feedback.handed(later(1));
         assert!(
             feedback.hold(later(500)) > Duration::from_millis(400),
             "the batch ahead of the frame was not held for"
