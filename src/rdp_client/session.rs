@@ -424,7 +424,9 @@ const PASSED_HELD_BYTES: usize = 32 * 1024;
 /// pace ([`Connect::paced`]), in bytes: small,
 /// so a socket left unread ([`PASSED_HELD`]) backs up at the host rather than
 /// here. At 2 MiB the same host never found the caller slow.
-const PASSED_RECEIVE_BUFFER: usize = 32 * 1024;
+// A 32 KiB window at 80 ms RTT limits a remote host to about 3 Mbit/s.
+// Keep the existing outstanding-frame limits for slow consumers.
+const PASSED_RECEIVE_BUFFER: usize = 512 * 1024;
 
 /// How much of one frame a streamed pipeline holds before its end
 /// ([`Event::Video`]): its access units' bytes together, and how many of them.
