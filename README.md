@@ -1,5 +1,7 @@
 # zDesk
 
+> This experimental branch restores progressive JPEG/PNG tiles. The PNG-only descriptions below apply to upstream. Use the matching viewer. See [the fork notes](docs/adaptive-fork.md).
+
 English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 Remote desktop in a browser, for Windows' and macOS's own remote desktop

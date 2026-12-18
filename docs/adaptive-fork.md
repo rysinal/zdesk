@@ -35,3 +35,18 @@ For the next update, keep this branch intact and rebase a new branch onto
 the full upstream revision. Check layout, visibility, tile formats and
 relay timing separately. Run `cargo test --locked --lib` and
 `cargo test --locked --manifest-path frontend/wasm/apple-adaptive/Cargo.toml`.
+
+## Experimental tile path
+
+This branch restores the pre-#811 progressive tile format on top of the
+rebased tree. Deploy the matching viewer before enabling the gateway. A
+PNG-only client can reject the entire batch when it encounters JPEG.
+
+The engine can take a tile round every 16.7 ms when the paint window and
+source allow it. For a normal update spanning at least twelve tiles after
+the first picture, JPEG quality is capped at 60. This is an area heuristic.
+A large still photo can also look softer until the lossless refresh arrives.
+The usual palette test, coarse levels and lossless refresh are retained.
+Full-frame AVC and Apple Adaptive passthrough bypass this tile path.
+The tile policy also affects bitmap fallback. Test those clients before
+considering a rollout. This branch leaves the RDP receive buffer unchanged.

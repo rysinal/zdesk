@@ -1,5 +1,7 @@
 # Architecture
 
+> This experimental branch restores progressive JPEG/PNG tiles. The PNG-only descriptions below apply to upstream. Use the matching viewer. See [the fork notes](adaptive-fork.md).
+
 zDesk is a single-user gateway for RDP and VNC targets, including Macs reached
 through their built-in Screen Sharing service. A Rust backend owns the remote
 protocol session and exposes one common HTTP/WebSocket interface to the React SPA,

@@ -7,6 +7,7 @@
 //!             VideoSink::msg()  ── ServerMsg ────────┤ handle pushed, in order
 //!                                                    ▼ mpsc, cap ENCODE_DEPTH
 //!                                order task: await handles FIFO → frame_tx
+//!                                            ⤷ settle tick → still JPEG tiles owed a lossless refresh
 //! ```
 //!
 //! FIFO collection keeps control messages in source order with the tiles around
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use log::{debug, info, warn};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 
 use crate::feedback::LinkFeedback;
 use crate::protocol::{
@@ -29,7 +31,7 @@ use crate::protocol::{
     StandardUnit, TileUnit, VideoColour, VideoUnit,
 };
 use crate::shadow::Rect;
-use crate::tiles::{Coded, Format, Round, Tiles};
+use crate::tiles::{Coded, Format, LEVELS, Round, Tiles};
 use crate::video;
 use crate::wire::MAX_BATCH_BYTES;
 
@@ -118,6 +120,34 @@ const RATE_SPAN: Duration = Duration::from_secs(1);
 /// link taking seconds, would widen it by as much.
 const TRIP_BYTES: u64 = 4 * 1024;
 
+/// How long a round of changed tiles may take the link at the tiles' quality before
+/// it goes coarse ([`crate::tiles::Round::coarse`]), and at each coarse level before
+/// it goes coarser, at what the link has been seen to carry
+/// ([`PaintWindow::carries`]). A few tiles of typing stay sharp on any link a desktop
+/// is usable over, and a whole new screen goes coarse below about 50 Mbit/s, where it
+/// would otherwise arrive row by row for a quarter of a second or more.
+const COARSE_SPAN: Duration = Duration::from_millis(250);
+
+/// The fewest bytes a painting's sample of what the link carries must span to count
+/// ([`PaintWindow::carries`]). A smaller one's time is the browser's painting, not
+/// the link: a tile of a few hundred bytes takes a whole animation frame on any
+/// link, and would read a LAN as a slow one. Half [`AHEAD`], because a slow link's
+/// window holds no more than that in flight, so a larger floor never sees one.
+const CARRY_BYTES: u64 = AHEAD / 2;
+
+/// How long a sample of what the link carries counts: the most within it is the
+/// rate. Longer than [`RATE_SPAN`], because only large paintings sample it, and a
+/// second of typing would otherwise forget a LAN.
+const CARRY_SPAN: Duration = Duration::from_secs(10);
+
+/// How often the order task looks for tiles sent as JPEG that have gone still, to be
+/// owed their lossless picture ([`Tiles::tick`]): a tile is still once a whole tick has
+/// gone by without it changing, so it is sent losslessly 50–100 ms after it stopped.
+/// TigerVNC's server refreshes what it sent lossy on the same 50 ms. It has to be its
+/// own timer rather than something the next round does, because a screen that stops
+/// changing takes no next round — which is exactly the case a refresh is for.
+const SETTLE_TICK: Duration = Duration::from_millis(50);
+
 /// The shortest gap between two rounds.
 ///
 /// The engines' frame boundaries are not a frame *rate*: RDP's is one `outputs`
@@ -128,7 +158,7 @@ const TRIP_BYTES: u64 = 4 * 1024;
 ///
 /// So the boundary proposes and this disposes. Damage between two rounds
 /// accumulates in the mirror and rides the next one, the tiles it touched coded once.
-const ROUND_INTERVAL: Duration = Duration::from_micros(33_333);
+const ROUND_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// The tiles, and when the next round may be taken.
 struct Video {
@@ -175,6 +205,11 @@ struct PaintWindow {
     rates: std::collections::VecDeque<(Instant, f64)>,
     /// The shortest round trip so far of a rectangle no larger than [`TRIP_BYTES`].
     shortest: Option<Duration>,
+    /// What the link has been seen to carry, in bytes a second, with when each was
+    /// sampled, and the latest of them, which outlives [`CARRY_SPAN`]: see
+    /// [`Self::carries`].
+    carried: std::collections::VecDeque<(Instant, f64)>,
+    last_carried: Option<f64>,
     // 仅 Apple Adaptive 使用。重连时随窗口一起清空，不能继承其他浏览器的速度。
     standard_large_min: Option<Duration>,
     standard_single: Option<(Instant, Duration, u64)>,
@@ -302,10 +337,50 @@ impl PaintWindow {
         (self.ahead + taken <= bound).then(|| self.ticket(taken, bytes, now))
     }
 
-    /// Whether there is room left under the bound at `now`: a round of tiles is taken
-    /// only while there is.
-    fn room(&mut self, now: Instant) -> bool {
-        self.ahead < self.bound(now)
+    /// What the link carries, in bytes a second: the most it was seen to within
+    /// [`CARRY_SPAN`], or the latest it was before that, and `None` before it has been
+    /// seen at all.
+    ///
+    /// A sample is what the browser painted from a rectangle's sending to its
+    /// painting, over that time less the shortest round trip, the distance, but never
+    /// less than half of it, which is close to what the link carried once it spans
+    /// [`CARRY_BYTES`].
+    fn carries(&mut self, now: Instant) -> Option<f64> {
+        while self
+            .carried
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > CARRY_SPAN)
+        {
+            self.carried.pop_front();
+        }
+        self.carried
+            .iter()
+            .map(|(_, rate)| *rate)
+            .reduce(f64::max)
+            .or(self.last_carried)
+    }
+
+    /// The level a round of changed tiles that would come to `bytes` at each of the
+    /// [`LEVELS`] goes at: the finest the link carries within [`COARSE_SPAN`], or the
+    /// coarsest where it carries none in time. A link not yet seen to carry anything
+    /// is taken as a slow one for a round larger than [`AHEAD`] at the tiles' quality,
+    /// which goes at the first coarse level, so a session's first picture on a slow
+    /// link comes coarse and settles, rather than taking seconds to arrive.
+    fn level(&mut self, bytes: [u64; LEVELS], now: Instant) -> usize {
+        match self.carries(now) {
+            Some(rate) => bytes
+                .iter()
+                .position(|&bytes| bytes as f64 <= rate * COARSE_SPAN.as_secs_f64())
+                .unwrap_or(LEVELS - 1),
+            None => usize::from(bytes[0] > AHEAD),
+        }
+    }
+
+    /// The room left under the bound at `now`, or `None` where there is none: what a
+    /// round of tiles may be taken in, a round being taken only while there is some.
+    fn room(&mut self, now: Instant) -> Option<u64> {
+        let bound = self.bound(now);
+        (self.ahead < bound).then(|| bound - self.ahead)
     }
 
     /// A coded tile of `bytes` is sent, room or none: its round was taken while there
@@ -351,6 +426,20 @@ impl PaintWindow {
             .push_back((now, (self.painted - before) as f64 / span.as_secs_f64()));
         if ticket.bytes <= TRIP_BYTES {
             self.shortest = Some(self.shortest.map_or(trip, |shortest| shortest.min(trip)));
+        }
+        let carried = self.painted - before;
+        if carried >= CARRY_BYTES {
+            // At most half the trip: a shortest trip measured behind a queue, as an
+            // attachment's first rectangles are, would otherwise leave next to no
+            // time and read any link as a fast one.
+            let distance = self.shortest.unwrap_or_default().min(trip / 2);
+            let rate = carried as f64
+                / trip
+                    .saturating_sub(distance)
+                    .max(Duration::from_millis(1))
+                    .as_secs_f64();
+            self.carried.push_back((now, rate));
+            self.last_carried = Some(rate);
         }
     }
 }
@@ -404,9 +493,15 @@ impl PaintAhead {
         self.window().take_over(bytes, Instant::now())
     }
 
-    /// Whether there is room for a round of tiles now: see [`PaintWindow::room`].
-    fn room(&self) -> bool {
+    /// The room for a round of tiles now: see [`PaintWindow::room`].
+    fn room(&self) -> Option<u64> {
         self.window().room(Instant::now())
+    }
+
+    /// The level a round of changed tiles of `bytes` at each level goes at now: see
+    /// [`PaintWindow::level`].
+    fn level(&self, bytes: [u64; LEVELS]) -> usize {
+        self.window().level(bytes, Instant::now())
     }
 
     /// Never waits: a [`Painted`] runs it wherever it is dropped.
@@ -514,8 +609,9 @@ struct Shared {
     /// at a time, in order" is [`Tiles::round_out`]'s guarantee.
     video: tokio::sync::Mutex<Video>,
     /// Signalled when a round may now be taken that could not be before: a round came
-    /// back with tiles still owed, or the browser painted tiles back under the paint
-    /// window. An engine parked on a clean `due_at` finds out from it. See [`VideoSink::round_returned`].
+    /// back with tiles still owed, the browser painted tiles back under the paint
+    /// window, or tiles went still and are owed their lossless picture. An engine parked
+    /// on a clean `due_at` finds out from it. See [`VideoSink::round_returned`].
     round_returned: Arc<Notify>,
     /// Whether the picture is the remote's own, passed through ([`VideoSink::pass`])
     /// rather than coded here. Set by the first frame passed, cleared when the desktop
@@ -570,12 +666,17 @@ struct Shared {
     /// bytes.
     graphics: AtomicU64,
     graphics_bytes: AtomicU64,
-    /// Rounds of tiles sent.
+    /// Rounds of tiles sent, and of them the refreshes: tiles owed their lossless picture,
+    /// and the coarse ones ([`crate::tiles::Round::coarse`]).
     rounds: AtomicU64,
-    /// Rectangles of tiles sent as PNG, as wlshare's WebP stills and as
+    refreshes: AtomicU64,
+    coarse: AtomicU64,
+    /// Rectangles of tiles sent as JPEG, as PNG, as wlshare's WebP stills and as
     /// wlshare's lossless tiles, planar bitmaps in its still stream where the
     /// desktop is still or a median predictor's residuals where it moves, and their
     /// bytes.
+    jpeg: AtomicU64,
+    jpeg_bytes: AtomicU64,
     png: AtomicU64,
     png_bytes: AtomicU64,
     webp: AtomicU64,
@@ -622,6 +723,7 @@ impl Shared {
     /// The count and the bytes tallied of tiles sent in `format`.
     fn tally(&self, format: Format) -> (&AtomicU64, &AtomicU64) {
         match format {
+            Format::Jpeg => (&self.jpeg, &self.jpeg_bytes),
             Format::Png => (&self.png, &self.png_bytes),
             Format::Webp => (&self.webp, &self.webp_bytes),
             Format::Still | Format::Median => (&self.lossless, &self.lossless_bytes),
@@ -634,7 +736,7 @@ impl Shared {
             oversized: AtomicBool::new(false),
             failure: Mutex::default(),
             video: tokio::sync::Mutex::new(Video {
-                tiles: Tiles::new(),
+                tiles: Tiles::new(crate::tiles::QUALITY),
                 due_at: None,
             }),
             round_returned: Arc::new(Notify::new()),
@@ -658,6 +760,10 @@ impl Shared {
             graphics: AtomicU64::new(0),
             graphics_bytes: AtomicU64::new(0),
             rounds: AtomicU64::new(0),
+            refreshes: AtomicU64::new(0),
+            coarse: AtomicU64::new(0),
+            jpeg: AtomicU64::new(0),
+            jpeg_bytes: AtomicU64::new(0),
             png: AtomicU64::new(0),
             png_bytes: AtomicU64::new(0),
             webp: AtomicU64::new(0),
@@ -808,10 +914,12 @@ impl VideoSink {
         // was sent is painted back under the paint window, and waits otherwise, the
         // damage meanwhile merging in the mirror. A painting that makes room wakes the
         // engine.
-        if !self.shared.ahead.room() {
+        let Some(room) = self.shared.ahead.room() else {
             return Ok(());
-        }
-        let Some(round) = video.tiles.take_round() else {
+        };
+        // A round the link would take too long to carry goes coarse, and settles.
+        let level = self.shared.ahead.level(video.tiles.changed_bytes());
+        let Some(round) = video.tiles.take_round(room, level) else {
             return Ok(());
         };
         video.due_at = Some(now + ROUND_INTERVAL);
@@ -832,8 +940,8 @@ impl VideoSink {
 
     /// Completes when a round may be taken that could not be before — the engines'
     /// third wake-up source, beside their own frame boundaries and [`Self::due_at`]:
-    /// a round came back with tiles still owed, or the browser painted tiles back under
-    /// the paint window.
+    /// a round came back with tiles still owed, the browser painted tiles back under
+    /// the paint window, or tiles went still and are owed their lossless picture.
     ///
     /// Needed because `due_at` says nothing while a round is out or the browser has
     /// not painted what it was sent: an engine that went idle then would park on it
@@ -866,7 +974,7 @@ impl VideoSink {
         }
         let video = self.shared.video.lock().await;
         let restart = self.shared.restart_owed.load(Ordering::Relaxed) && !video.tiles.round_out();
-        if !(video.tiles.owes() || restart) || !self.shared.ahead.room() {
+        if !(video.tiles.owes() || restart) || self.shared.ahead.room().is_none() {
             return None;
         }
         // Owed tiles with no deadline yet arrived before any round went out; they
@@ -1786,14 +1894,42 @@ impl VideoSink {
     }
 }
 
-/// Collect finished rounds in push order and forward their tiles.
+/// One settle tick: tiles sent as JPEG that have gone still are owed their lossless
+/// picture, and the engine is woken to take the round that sends it.
+async fn settle_tiles(shared: &Shared) {
+    if shared.video.lock().await.tiles.tick() {
+        shared.round_returned.notify_one();
+    }
+}
+
+/// Collect finished rounds in push order and forward their tiles, and owe tiles that
+/// went still their lossless picture.
+///
+/// The settle timer belongs here rather than anywhere the rounds arrive, because the
+/// case it exists for is a screen that has stopped producing them.
 async fn order_loop(
     engine: &'static str,
     mut rx: mpsc::Receiver<Pending>,
     frame_tx: mpsc::Sender<ServerMsg>,
     shared: Arc<Shared>,
 ) {
-    while let Some(item) = rx.recv().await {
+    let mut settle = tokio::time::interval(SETTLE_TICK);
+    // Delay rather than Burst: a tick missed while the queue was busy is a tick
+    // whose refresh is still owed, and firing the backlog at once would only mark
+    // stillness that a burst of ticks did not measure.
+    settle.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        let item = tokio::select! {
+            item = rx.recv() => match item {
+                Some(item) => item,
+                None => break,
+            },
+            _ = settle.tick() => {
+                settle_tiles(&shared).await;
+                continue;
+            }
+        };
         let (handle, held) = match item {
             Pending::Msg(msg) => {
                 if frame_tx.send(msg).await.is_err() {
@@ -1843,7 +1979,7 @@ async fn order_loop(
         };
         let owed = {
             let mut video = shared.video.lock().await;
-            video.tiles.put_back();
+            video.tiles.put_back(&round, &coded);
             video.tiles.owes() || shared.restart_owed.load(Ordering::Relaxed)
         };
         // Damage may have landed while the round was out, and the engine may be
@@ -1882,8 +2018,21 @@ async fn send_round(
     shared.round_bytes.store(bytes as u64, Ordering::Relaxed);
     held.settle(bytes);
     shared.rounds.fetch_add(1, Ordering::Relaxed);
+    if round.lossless() {
+        shared.refreshes.fetch_add(1, Ordering::Relaxed);
+    }
+    if round.coarse() {
+        shared.coarse.fetch_add(1, Ordering::Relaxed);
+    }
     debug!(
-        "{engine}: sent {} tile(s) in {} rectangle(s), {bytes} bytes",
+        "{engine}: {} {} tile(s) in {} rectangle(s), {bytes} bytes",
+        if round.lossless() {
+            "refreshed".to_owned()
+        } else if round.coarse() {
+            format!("sent coarse at q{}", round.quality())
+        } else {
+            "sent".to_owned()
+        },
         round.tiles(),
         coded.len()
     );
@@ -1946,8 +2095,9 @@ fn micros(since: Instant) -> u64 {
 ///
 /// - `passed` and `keyframe` are read together for a passed stream: keyframe bytes
 ///   against all of them say how much of the stream the remote spent starting over.
-/// - `rounds` and `png` are the tiles: how many rounds went, and what their
-///   rectangles came to.
+/// - `rounds`, `refreshes`, `coarse`, `jpeg` and `png` are the tiles: how many rounds
+///   went, how many of them sent still tiles losslessly and how many changed tiles
+///   coarse, and what the rectangles came to in each format.
 /// - `coding` against `waiting` says whether the rounds overlapped the read loop:
 ///   `waiting` accrues only while the order task finds a round *unfinished*.
 /// - `stalled` is what the read loop still pays, waiting on the queue or the budget.
@@ -1960,6 +2110,10 @@ struct Totals {
     graphics: u64,
     graphics_bytes: u64,
     rounds: u64,
+    refreshes: u64,
+    coarse: u64,
+    jpeg: u64,
+    jpeg_bytes: u64,
     png: u64,
     png_bytes: u64,
     webp: u64,
@@ -1986,6 +2140,10 @@ impl Totals {
             graphics: load(&shared.graphics),
             graphics_bytes: load(&shared.graphics_bytes),
             rounds: load(&shared.rounds),
+            refreshes: load(&shared.refreshes),
+            coarse: load(&shared.coarse),
+            jpeg: load(&shared.jpeg),
+            jpeg_bytes: load(&shared.jpeg_bytes),
             png: load(&shared.png),
             png_bytes: load(&shared.png_bytes),
             webp: load(&shared.webp),
@@ -2007,7 +2165,7 @@ impl fmt::Display for Totals {
             f,
             "{} passed unit(s) / {} bytes, {} keyframe(s) / {} bytes, \
              {} graphics run(s) / {} bytes passed, \
-             {} round(s) of tiles: {} PNG / {} bytes, {} WebP / {} bytes and {} lossless / {} bytes, {} copied, {} cached, \
+             {} round(s) of tiles, {} of them refreshes and {} coarse: {} JPEG / {} bytes, {} PNG / {} bytes, {} WebP / {} bytes and {} lossless / {} bytes, {} copied, {} cached, \
              {}µs coding in {}µs of waiting, engine stalled {}µs",
             self.units,
             self.passed_bytes,
@@ -2016,6 +2174,10 @@ impl fmt::Display for Totals {
             self.graphics,
             self.graphics_bytes,
             self.rounds,
+            self.refreshes,
+            self.coarse,
+            self.jpeg,
+            self.jpeg_bytes,
             self.png,
             self.png_bytes,
             self.webp,
@@ -2053,7 +2215,7 @@ mod tests {
             .collect()
     }
 
-    /// `w`×`h` of noise, more colours than a palette holds, so its tiles are PNGs of RGB.
+    /// `w`×`h` of noise, more colours than a palette holds, so its tiles go as JPEG.
     fn noise(w: u16, h: u16, salt: u32) -> Vec<u8> {
         let mut seed = salt;
         (0..usize::from(w) * usize::from(h) * 3)
@@ -2118,6 +2280,12 @@ mod tests {
             Some(ServerMsg::Resize { .. })
         ));
         (sink, frame_rx)
+    }
+
+    /// Have `sink`'s browser seen to paint as fast as a link carries anything, so no
+    /// round goes coarse: for a test of something else.
+    fn on_a_fast_link(sink: &VideoSink) {
+        sink.shared.ahead.window.lock().unwrap().last_carried = Some(f64::MAX);
     }
 
     /// A sink for a source that holds an oversize desktop, told the desktop is
@@ -2506,30 +2674,134 @@ mod tests {
     fn a_round_of_tiles_is_taken_in_the_room_left_and_sent_whole() {
         let start = Instant::now();
         let mut window = PaintWindow::default();
-        assert!(window.room(start));
+        assert_eq!(window.room(start), Some(AHEAD));
         let over = window.take_over(3 * AHEAD, start);
-        assert!(!window.room(start), "a round past the bound leaves no room");
+        assert_eq!(
+            window.room(start),
+            None,
+            "a round past the bound leaves no room"
+        );
         window.painted(over, start + Duration::from_millis(5));
-        assert!(window.room(start + Duration::from_millis(5)));
+        assert!(window.room(start + Duration::from_millis(5)).is_some());
+    }
+
+    /// What the link carries is read from paintings that span enough of it, the most
+    /// of them lately or the latest before that; a round goes at the finest level the
+    /// link carries within the span, and the coarsest where it carries none, and on a
+    /// link not yet seen to carry anything at the first coarse level where it is
+    /// larger than the floor.
+    #[test]
+    fn a_round_goes_as_coarse_as_the_link_needs_to_carry_it_in_time() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // A round of `fine` bytes at the tiles' quality, at the levels' guessed ratios.
+        let round = |fine: u64| [fine, fine / 5, fine * 12 / 100, fine / 12];
+        let mut window = PaintWindow::default();
+        assert!(window.carries(at(0)).is_none());
+        assert_eq!(window.level(round(AHEAD), at(0)), 0);
+        assert_eq!(
+            window.level(round(AHEAD + 1), at(0)),
+            1,
+            "an unmeasured link is a slow one"
+        );
+        assert_eq!(
+            window.level(round(16 * 1024 * 1024), at(0)),
+            1,
+            "an unmeasured link went past the baseline"
+        );
+
+        // A tile of a few hundred bytes taking a whole animation frame says nothing.
+        let ticket = window.take(300, at(0)).unwrap();
+        window.painted(ticket, at(16));
+        assert!(window.carries(at(16)).is_none());
+
+        // 1 Mbit/s: 128 KiB in about a second.
+        let ticket = window.take_over(128 * 1024, at(100));
+        window.painted(ticket, at(1150));
+        let slow = window.carries(at(1150)).expect("measured");
+        assert!((120_000.0..130_000.0).contains(&slow), "{slow}");
+        assert_eq!(
+            window.level(round(24 * 1024), at(1150)),
+            0,
+            "a few tiles of typing went coarse"
+        );
+        assert_eq!(
+            window.level(round(128 * 1024), at(1150)),
+            1,
+            "a new screen on a slow link stayed fine"
+        );
+        assert_eq!(
+            window.level(round(256 * 1024), at(1150)),
+            2,
+            "a large one stayed at the baseline"
+        );
+        assert_eq!(
+            window.level(round(2 * 1024 * 1024), at(1150)),
+            3,
+            "a whole desktop stayed short of the coarsest"
+        );
+
+        // A LAN: 256 KiB in a frame, which the slow sample does not outweigh.
+        let ticket = window.take_over(256 * 1024, at(2000));
+        window.painted(ticket, at(2016));
+        assert_eq!(
+            window.level(round(2 * 1024 * 1024), at(2016)),
+            0,
+            "a whole screen went coarse on a LAN"
+        );
+
+        // Long past both, the latest still stands.
+        assert_eq!(window.carries(at(60_000)), window.last_carried);
+        assert_eq!(window.level(round(2 * 1024 * 1024), at(60_000)), 0);
+    }
+
+    /// A slow link's window holds no more than its floor in flight, and a painting of
+    /// that much, less the distance, still reads the link: a whole screen goes past
+    /// the baseline on it, where an unmeasured link holds it there.
+    #[test]
+    fn a_slow_links_window_still_reads_what_it_carries() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let screen = [2_000_000, 400_000, 240_000, 166_000];
+        let mut window = PaintWindow::default();
+        let ticket = window.take(300, at(0)).unwrap();
+        window.painted(ticket, at(60));
+        assert_eq!(window.level(screen, at(60)), 1);
+        // 300 kbit/s: 24 KiB in about 0.65 s, and the 60 ms of distance.
+        let ticket = window
+            .take(24 * 1024, at(100))
+            .expect("room under the floor");
+        window.painted(ticket, at(815));
+        let slow = window.carries(at(815)).expect("measured");
+        assert!((36_000.0..40_000.0).contains(&slow), "{slow}");
+        assert_eq!(window.level(screen, at(815)), 3);
     }
 
     /// A browser that attaches starts unmeasured, whatever the last one's link was: a
-    /// LAN's shortest trip is forgotten, and a rectangle sent to the last one gives its
+    /// LAN's measures are forgotten, and a rectangle sent to the last one gives its
     /// room back when it is let go and measures nothing of the new one.
     #[test]
     fn a_new_attachment_forgets_the_last_ones_link() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
+        let screen = [2_000_000, 400_000, 240_000, 166_000];
         let mut window = PaintWindow::default();
         let ticket = window.take(300, at(0)).unwrap();
         window.painted(ticket, at(5));
-        assert!(window.shortest.is_some());
+        let ticket = window.take_over(256 * 1024, at(10));
+        window.painted(ticket, at(26));
+        assert_eq!(window.level(screen, at(26)), 0, "a LAN");
         let gone = window.take_over(512 * 1024, at(30));
 
         window.attach(1);
         assert!(
-            window.shortest.is_none() && window.rates.is_empty(),
+            window.carries(at(40)).is_none() && window.shortest.is_none(),
             "the LAN's measures outlived it"
+        );
+        assert_eq!(
+            window.level(screen, at(40)),
+            1,
+            "a reattached browser went at the last one's link"
         );
         window.painted(gone, at(41));
         assert_eq!(
@@ -2537,11 +2809,29 @@ mod tests {
             "a rectangle of the last attachment kept its room"
         );
         assert!(
-            window.shortest.is_none() && window.rates.is_empty(),
+            window.carries(at(41)).is_none(),
             "a rectangle of the last attachment measured the new one"
         );
         window.attach(1);
         assert_eq!(window.attachment, 1);
+
+        // The new attachment's first rectangle waits behind the repaint the old one
+        // was owed, 450 ms on its 1 Mbit/s link, and is its shortest trip: a sample of
+        // as long reads the link at twice what it painted in it, not as a LAN.
+        let first = window.take(300, at(100)).unwrap();
+        let queued = window.take(24 * 1024, at(100)).unwrap();
+        window.painted(first, at(550));
+        window.painted(queued, at(550));
+        let carried = window.carries(at(550)).expect("measured");
+        assert!(
+            carried < 2.0 * (24 * 1024 + 300) as f64 / 0.45 + 1.0,
+            "{carried}"
+        );
+        assert_eq!(
+            window.level(screen, at(550)),
+            3,
+            "a queued start read a slow link as a fast one"
+        );
     }
 
     /// A 300 kbit/s link kept full for a minute: its queue never empties, every
@@ -3439,6 +3729,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_picture_starts_behind_its_start_and_a_repaint_starts_it_again() {
         let (sink, mut frame_rx) = video_sink(640, 480).await;
+        on_a_fast_link(&sink);
         let area = rect(0, 0, 320, 64);
 
         sink.damage(area, &rgb(area.w(), area.h(), 1))
@@ -3497,19 +3788,74 @@ mod tests {
         );
     }
 
-    /// A session's first picture is lossless at once, a tile of many colours a PNG as
-    /// much as one of few, on a link not yet measured as on any other.
+    /// A session's first picture on a link not yet measured comes coarse, every tile
+    /// of many colours a JPEG, and settles to the lossless picture once it is still;
+    /// on a link measured fast it comes lossless at once.
     #[tokio::test]
-    async fn a_first_picture_is_lossless_at_once() {
+    async fn a_first_picture_on_an_unmeasured_link_comes_coarse_and_settles() {
         let (sink, mut frame_rx) = video_sink(256, 128).await;
         let whole = rect(0, 0, 256, 128);
         let pixels = noise(256, 128, 3);
         let first = round(&sink, &mut frame_rx, whole, &pixels).await;
-        assert!(first.iter().all(|unit| unit.format == Format::Png));
+        assert!(first.iter().all(|unit| unit.format == Format::Jpeg));
+        assert_eq!(sink.shared.coarse.load(Ordering::Relaxed), 1);
+        drop(first);
+        // The settle ticks make it lossless, nothing coarse among them: as an engine
+        // does, every wake-up a frame.
+        let mut lossless = 0;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lossless < 8 {
+                sink.round_returned().await;
+                sink.frame().await.unwrap();
+                sink.flush().await;
+                while let Ok(msg) = frame_rx.try_recv() {
+                    let ServerMsg::Tile(unit) = msg else {
+                        panic!("expected tiles, got {msg:?}")
+                    };
+                    assert_eq!(unit.format, Format::Png, "a refresh was not lossless");
+                    lossless += usize::from(unit.w / 64);
+                }
+            }
+        })
+        .await
+        .expect("the coarse picture never settled");
         assert_eq!(
-            first.iter().map(|unit| u32::from(unit.w)).sum::<u32>(),
-            2 * 256,
-            "not every tile of the picture"
+            sink.shared.coarse.load(Ordering::Relaxed),
+            1,
+            "a refresh went coarse"
+        );
+
+        let (sink, mut frame_rx) = video_sink(256, 128).await;
+        on_a_fast_link(&sink);
+        let flat = vec![200; 256 * 128 * 3];
+        let first = round(&sink, &mut frame_rx, whole, &flat).await;
+        assert!(first.iter().all(|unit| unit.format == Format::Png));
+        assert_eq!(sink.shared.coarse.load(Ordering::Relaxed), 0);
+    }
+
+    /// A reattach, which resets the session's link feedback, takes the sink's paint
+    /// window back to unmeasured: a whole picture on a link measured fast comes lossless,
+    /// and after a reattach comes coarse again, until the new link has been seen.
+    #[tokio::test]
+    async fn a_reattached_browser_is_not_taken_at_the_last_ones_link() {
+        let (sink, mut frame_rx) = video_sink(256, 128).await;
+        on_a_fast_link(&sink);
+        let whole = rect(0, 0, 256, 128);
+        let first = round(&sink, &mut frame_rx, whole, &noise(256, 128, 5)).await;
+        assert_eq!(
+            sink.shared.coarse.load(Ordering::Relaxed),
+            0,
+            "a fast link's picture went coarse"
+        );
+        drop(first);
+
+        sink.shared.feedback.reset();
+        let again = round(&sink, &mut frame_rx, whole, &noise(256, 128, 6)).await;
+        assert!(again.iter().all(|unit| unit.format == Format::Jpeg));
+        assert_eq!(
+            sink.shared.coarse.load(Ordering::Relaxed),
+            1,
+            "a reattached browser went at the last one's link"
         );
     }
 
@@ -3534,7 +3880,7 @@ mod tests {
             .lock()
             .await
             .tiles
-            .take_round()
+            .take_round(u64::MAX, 0)
             .expect("owed tiles");
 
         // frame() while the round is out: early return, with the restart left for a
@@ -3736,6 +4082,7 @@ mod tests {
     #[tokio::test]
     async fn a_round_waits_for_the_tiles_before_it_to_be_painted() {
         let (sink, mut frame_rx) = video_sink(640, 192).await;
+        on_a_fast_link(&sink);
         let whole = rect(0, 0, 640, 192);
         let first = round(&sink, &mut frame_rx, whole, &noise(640, 192, 1)).await;
         assert!(
@@ -3775,24 +4122,69 @@ mod tests {
         assert_eq!(second.iter().map(|unit| unit.h).sum::<u16>(), 192);
     }
 
-    /// A tile is sent once, and a still screen costs nothing after it: nothing is owed,
-    /// and a frame boundary sends nothing.
+    /// A tile sent as JPEG is sent again losslessly once it is still, woken by the settle
+    /// tick the way a returning round wakes the engine, and nothing after that: a still
+    /// screen costs nothing once it is lossless.
     #[tokio::test(start_paused = true)]
-    async fn a_still_tile_is_sent_once_and_then_nothing() {
+    async fn a_still_jpeg_tile_is_sent_again_losslessly_and_then_nothing() {
+        let (sink, mut frame_rx) = video_sink(128, 64).await;
+        let photo = rect(0, 0, 64, 64);
+        let lossy = round(&sink, &mut frame_rx, photo, &noise(64, 64, 1)).await;
+        assert_eq!(
+            lossy.iter().map(|unit| unit.format).collect::<Vec<_>>(),
+            [Format::Jpeg]
+        );
+        drop(lossy);
+
+        // As an engine does: every wake-up a frame, until one sends something. The
+        // painting wakes it before the tick has found the tile still.
+        tokio::time::timeout(SETTLE_TICK * 4, async {
+            while frame_rx.is_empty() {
+                sink.round_returned().await;
+                sink.frame().await.unwrap();
+                sink.flush().await;
+            }
+        })
+        .await
+        .expect("a still JPEG tile was never refreshed");
+        let lossless = drain_tiles(&mut frame_rx).await;
+        assert_eq!(
+            lossless
+                .iter()
+                .map(|unit| (unit.x, unit.y, unit.w, unit.h, unit.format))
+                .collect::<Vec<_>>(),
+            [(0, 0, 64, 64, Format::Png)]
+        );
+        assert_eq!(sink.shared.refreshes.load(Ordering::Relaxed), 1);
+        drop(lossless);
+
+        tokio::time::sleep(SETTLE_TICK * 4).await;
+        assert!(
+            sink.due_at().await.is_none(),
+            "a lossless picture was owed again"
+        );
+        sink.frame().await.unwrap();
+        sink.flush().await;
+        assert!(
+            frame_rx.try_recv().is_err(),
+            "a lossless picture was sent again"
+        );
+    }
+
+    /// A tile of few colours is lossless the first time, and owes nothing when it goes
+    /// still.
+    #[tokio::test(start_paused = true)]
+    async fn a_lossless_tile_owes_nothing_when_it_goes_still() {
         let (sink, mut frame_rx) = video_sink(320, 240).await;
-        for (area, pixels) in [
-            (rect(0, 0, 320, 64), vec![90; 320 * 64 * 3]),
-            (rect(0, 64, 64, 64), noise(64, 64, 1)),
-        ] {
-            let tiles = round(&sink, &mut frame_rx, area, &pixels).await;
-            assert!(tiles.iter().all(|unit| unit.format == Format::Png));
-            drop(tiles);
-            tokio::time::sleep(ROUND_INTERVAL * 4).await;
-            assert!(sink.due_at().await.is_none(), "a sent tile was owed again");
-            sink.frame().await.unwrap();
-            sink.flush().await;
-            assert!(frame_rx.try_recv().is_err(), "a sent tile was sent again");
-        }
+        let area = rect(0, 0, 320, 64);
+        let tiles = round(&sink, &mut frame_rx, area, &vec![90; 320 * 64 * 3]).await;
+        assert!(tiles.iter().all(|unit| unit.format == Format::Png));
+        drop(tiles);
+        tokio::time::sleep(SETTLE_TICK * 4).await;
+        assert!(
+            sink.due_at().await.is_none(),
+            "a lossless tile was owed a refresh"
+        );
     }
 
     /// What the engines park on. `None` has to mean "nothing could be taken now", or a
