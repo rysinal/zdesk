@@ -446,6 +446,10 @@ impl PaintTracker {
     /// distance. An attachment owing nothing always may — that is what keeps the
     /// lag rule from being a deadlock rather than a pacing.
     fn admits_a_batch(&self) -> bool {
+        if !self.relayed_rdp && !self.apple_adaptive {
+            return self.in_flight() < PAINT_WINDOW
+                && self.behind().saturating_sub(self.distance()) <= PAINT_LAG_LIMIT;
+        }
         let limit = PAINT_LAG_LIMIT.max(self.adaptive_distance() + KEEPING_UP);
         self.in_flight() < PAINT_WINDOW && self.behind() <= limit
     }
@@ -604,7 +608,7 @@ impl PaintTracker {
         let distance = if self.apple_adaptive || self.relayed_rdp {
             self.adaptive_distance()
         } else {
-            self.baseline().or(self.fastest).unwrap_or_default()
+            self.distance()
         };
         slowest.saturating_sub(distance) <= KEEPING_UP
     }

@@ -1,6 +1,6 @@
-# Adaptive desktop changes based on v0.0.553
+# Adaptive desktop changes rebased onto 0.0.562
 
-The base commit is `0368707af09db9c66ffb7804200ab369e562da1c`. The Mac drag
+The base commit is `0402c5220a4c274814280223badcefaea2fdedb7`. The Mac drag
 and user request parsers are already upstream in [#805](https://github.com/andrewtheguy/zdesk/pull/805).
 The stream test in `src/vnc.rs` sends both messages before a two-rectangle update.
 
@@ -21,11 +21,17 @@ The stream test in `src/vnc.rs` sends both messages before a two-rectangle updat
   timed resume. The display socket's `clipboardRequest` coalesces pending Mac
   reads. The session socket retains its clipboard panel behavior.
 
-The stock UI does not send these extra visibility messages. Only send them when
-the client knows the visibility of the whole session.
+The stock UI uses the upstream visibility message, which pauses a hidden
+Mac desktop and requests a full refresh on return. An embedding client that
+needs a low-rate stream while hidden can use the separate paint acknowledgement
+path above. Choose one path per session.
 
-For the next upstream release, fetch its tag, branch from the new tag and
-cherry-pick the fork commit. Check the heartbeat and output timers together in
-`src/rdp_client/session.rs`. Recheck control message handling, run
-`cargo test --locked --lib`, and separately run
+For direct RDP, the shortest pong can bound the estimate of the network
+round trip. On a local relay the pong ends at the relay, so the RDP window
+uses bounded browser paint feedback. Both paths keep the outstanding batch
+limit and require actual paint acknowledgements.
+
+For the next update, keep this branch intact and rebase a new branch onto
+the full upstream revision. Check layout, visibility, tile formats and
+relay timing separately. Run `cargo test --locked --lib` and
 `cargo test --locked --manifest-path frontend/wasm/apple-adaptive/Cargo.toml`.
