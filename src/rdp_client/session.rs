@@ -597,6 +597,23 @@ impl PassedFrames {
         frames >= PASSED_HELD && bytes >= frames * PASSED_HELD_BYTES
     }
 
+    // 首次绘制确认前还没有浏览器 RTT，不能把本机中继的零延迟当成客户端积压。
+    // Windows 音频也在这个套接字上。短暂落后时多读一帧，真实绘制确认仍由 composed 控制。
+    fn stop_reading(&self, now: Instant, audio: bool) -> bool {
+        if !self.held(now) {
+            return false;
+        }
+        if self.owed_bytes >= PASSED_RECEIVE_BUFFER {
+            return true;
+        }
+        if self.acknowledged == 0 {
+            let first = self.owed.front().expect("held frames").2;
+            return self.owed.len() > PASSED_AHEAD
+                || now.saturating_duration_since(first) >= Duration::from_millis(100);
+        }
+        !audio || self.waiting(now).0 >= PASSED_AHEAD
+    }
+
     /// A run of `bytes` was handed to the caller at `now`, ending `frame` if it
     /// ends one.
     fn handed(&mut self, bytes: usize, frame: Option<u32>, now: Instant) {
@@ -1636,7 +1653,10 @@ impl<'a> Active<'a> {
             // Not while the caller is behind on a pipeline passed at its pace: the
             // host is to find that out from its own socket. A socket left unread is
             // not a host that says nothing.
-            let reading = !(self.caller_paced && self.passed.held(Instant::now()));
+            let reading = !(self.caller_paced
+                && self
+                    .passed
+                    .stop_reading(Instant::now(), self.dynamics.audio));
             if !reading {
                 self.silence.reader_away();
             }
@@ -3386,6 +3406,32 @@ mod tests {
             Vec::new(),
             "never handed over"
         );
+    }
+
+    #[test]
+    fn startup_and_audio_share_a_bounded_read_ahead_without_early_acks() {
+        let now = Instant::now();
+        let mut frames = PassedFrames::default();
+        for id in 1..=3 {
+            frames.handed(65536, Some(id), now);
+        }
+        assert!(frames.held(now));
+        assert!(!frames.stop_reading(now, false));
+        assert!(frames.stop_reading(now + Duration::from_millis(100), true));
+        frames.handed(65536, Some(4), now);
+        assert!(frames.stop_reading(now, true));
+        assert_eq!(frames.acknowledged, 0);
+        assert_eq!(frames.composed(1, now), vec![(1, 1)]);
+        assert!(frames.stop_reading(now, true));
+        assert_eq!(frames.composed(2, now), vec![(2, 2)]);
+        assert!(frames.stop_reading(now, false));
+        assert!(!frames.stop_reading(now, true));
+        frames.handed(65536, Some(5), now);
+        assert!(frames.stop_reading(now, true));
+        let mut heavy = PassedFrames::default();
+        heavy.handed(PASSED_RECEIVE_BUFFER, Some(1), now);
+        heavy.handed(1, Some(2), now);
+        assert!(heavy.stop_reading(now, true));
     }
 
     /// The socket is left while [`PASSED_HELD`] frames wait, and read again as soon
