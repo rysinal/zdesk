@@ -474,9 +474,6 @@ fn connect_config(
         resize: config.egfx(),
         // Passed to the browser whenever it is on: the gateway composes none.
         egfx: config.egfx(),
-        // The whole desktop unless the session chose H.264 by region: the host
-        // rate-controls all of it to the page's link that way, where by region most
-        // of the desktop is RemoteFX Progressive, which it does not.
         h264: match (plan.rdp_h264, choices.pipeline) {
             (true, Pipeline::AdaptiveRegion) => H264::ByRegion,
             (true, _) => H264::WholeDesktop,
@@ -491,13 +488,9 @@ fn connect_config(
         // detection: MS-RDPBCGR 2.2.1.3.2 has the pipeline's flag require it, and
         // the detection alone changes nothing a Windows host draws.
         autodetect: config.egfx(),
-        // A pipeline with H.264 is drawn for the page's link: the host
-        // rate-controls its H.264 for a client that also claims UDP, the claim
-        // turned down when the host takes it up, and the session answers the
-        // detection at the page's pace and leaves the host's socket unread while
-        // the page is behind. High quality claims none, answers with what its own
-        // connection measures, and its socket is read as it comes.
-        multitransport: plan.rdp_h264,
+        // 全画面经 TCP 直传。声明 UDP 后再拒绝会让部分 Windows 主机长时间低速起步。
+        // 区域编码维持原协商，两者都保留带宽探测和按绘制确认限流。
+        multitransport: plan.rdp_h264 && !plan.rdp_video,
         paced: plan.rdp_h264,
         audio: audio.map(|bridge| Box::new(Sound(bridge)) as Box<dyn AudioSink>),
         camera: uplinks
