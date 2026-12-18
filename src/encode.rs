@@ -498,10 +498,16 @@ impl PaintAhead {
         self.window().room(Instant::now())
     }
 
-    /// The level a round of changed tiles of `bytes` at each level goes at now: see
-    /// [`PaintWindow::level`].
-    fn level(&self, bytes: [u64; LEVELS]) -> usize {
-        self.window().level(bytes, Instant::now())
+    // At half the coarse budget, try smaller JPEGs before sacrificing palette text.
+    fn tile_plan(&self, bytes: [u64; LEVELS]) -> (usize, bool) {
+        let mut window = self.window();
+        let now = Instant::now();
+        let level = window.level(bytes, now);
+        let tight = level == 0
+            && window
+                .carries(now)
+                .is_some_and(|rate| bytes[0] as f64 > rate * COARSE_SPAN.as_secs_f64() / 2.0);
+        (level, tight)
     }
 
     /// Never waits: a [`Painted`] runs it wherever it is dropped.
@@ -918,10 +924,13 @@ impl VideoSink {
             return Ok(());
         };
         // A round the link would take too long to carry goes coarse, and settles.
-        let level = self.shared.ahead.level(video.tiles.changed_bytes());
-        let Some(round) = video.tiles.take_round(room, level) else {
+        let (level, tight) = self.shared.ahead.tile_plan(video.tiles.changed_bytes());
+        let Some(mut round) = video.tiles.take_round(room, level) else {
             return Ok(());
         };
+        if tight {
+            round.limit_motion_jpeg();
+        }
         video.due_at = Some(now + ROUND_INTERVAL);
         // Dropped before the spawn and the push: the whole point is that `damage` gets
         // the lock back while the worker codes.

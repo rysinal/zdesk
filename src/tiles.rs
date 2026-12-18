@@ -36,6 +36,8 @@ use crate::video::Mirror;
 /// whose side is not a multiple of it is cut there.
 pub const TILE: u16 = 64;
 
+const MOTION_TILES: usize = 12;
+
 /// The JPEG quality a changed tile of many colours is sent at until it is still
 /// and sent losslessly, on every target: high enough that a link with room to spare
 /// shows a desktop worth looking at, and no key's to change. A link that would
@@ -382,7 +384,7 @@ impl Tiles {
         let quality = match level {
             // 大片变化只压缩原本要发 JPEG 的区域。首屏、小范围编辑、
             // 调色板 PNG 和静止补清保持原有路径。
-            0 if tiles >= 12 && !start && !lossless => self.quality.min(60),
+            0 if tiles >= MOTION_TILES && !start && !lossless => self.quality.min(60),
             0 => self.quality,
             coarse => COARSE_QUALITIES[coarse - 1].min(self.quality),
         };
@@ -460,6 +462,13 @@ pub struct Round {
 }
 
 impl Round {
+    // Keep the normal palette decision. Only already-lossy tiles need smaller JPEGs.
+    pub(crate) fn limit_motion_jpeg(&mut self) {
+        if !self.start && !self.lossless && self.tiles() >= MOTION_TILES {
+            self.quality = self.quality.min(COARSE_QUALITIES[0]);
+        }
+    }
+
     /// Whether this round sends tiles owed their lossless picture rather than tiles that
     /// changed.
     pub fn lossless(&self) -> bool {
@@ -706,6 +715,41 @@ mod tests {
         let coded = round.code().expect("a round codes");
         tiles.put_back(&round, &coded);
         (round, coded)
+    }
+
+    #[test]
+    fn tight_motion_keeps_palette_text_and_small_edits() {
+        let mut tiles = Tiles::new(QUALITY);
+        tiles.want(768, 64);
+        tiles
+            .blit(placed(0, 0, 768, 64), &noise(768, 64, 9))
+            .unwrap();
+        let mut start = tiles.take_round(0, 0).unwrap();
+        start.limit_motion_jpeg();
+        assert_eq!(start.quality(), QUALITY);
+        tiles.put_back(&start, &start.code().unwrap());
+
+        let mut image = noise(768, 64, 1);
+        for row in image.as_chunks_mut::<{ 768 * 3 }>().0 {
+            row[..192].fill(255);
+            row[..24].fill(0);
+        }
+        tiles.blit(placed(0, 0, 768, 64), &image).unwrap();
+        let mut motion = tiles.take_round(0, 0).unwrap();
+        motion.limit_motion_jpeg();
+        assert_eq!(motion.quality(), 20);
+        let parts = motion.code().unwrap();
+        assert_eq!(parts[0].format, Format::Png);
+        assert_eq!(parts[1].format, Format::Jpeg);
+        tiles.put_back(&motion, &parts);
+        tiles.tick();
+        assert!(tiles.tick());
+        assert_eq!(sent(&mut tiles, u64::MAX).1[0].format, Format::Png);
+
+        tiles.blit(placed(0, 0, 64, 64), &noise(64, 64, 3)).unwrap();
+        let mut edit = tiles.take_round(0, 0).unwrap();
+        edit.limit_motion_jpeg();
+        assert_eq!(edit.quality(), QUALITY);
     }
 
     #[test]
