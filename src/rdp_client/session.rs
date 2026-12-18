@@ -420,13 +420,12 @@ const PASSED_HELD: usize = 2;
 /// second behind the desktop.
 const PASSED_HELD_BYTES: usize = 32 * 1024;
 
-/// The receive buffer of a session while it passes a pipeline at the caller's
-/// pace ([`Connect::paced`]), in bytes: small,
-/// so a socket left unread ([`PASSED_HELD`]) backs up at the host rather than
-/// here. At 2 MiB the same host never found the caller slow.
-// A 32 KiB window at 80 ms RTT limits a remote host to about 3 Mbit/s.
-// Keep the existing outstanding-frame limits for slow consumers.
-const PASSED_RECEIVE_BUFFER: usize = 512 * 1024;
+/// Experimental socket receive window for a short host hop. A longer hop may
+/// be throughput-limited by this value even on an uncongested link.
+const PASSED_RECEIVE_BUFFER: usize = 96 * 1024;
+
+/// Keep the outstanding audio read-ahead byte limit independent of the socket.
+const PASSED_READ_AHEAD_BYTES: usize = 512 * 1024;
 
 /// How much of one frame a streamed pipeline holds before its end
 /// ([`Event::Video`]): its access units' bytes together, and how many of them.
@@ -603,7 +602,7 @@ impl PassedFrames {
         if !self.held(now) {
             return false;
         }
-        if self.owed_bytes >= PASSED_RECEIVE_BUFFER {
+        if self.owed_bytes >= PASSED_READ_AHEAD_BYTES {
             return true;
         }
         if self.acknowledged == 0 {
@@ -3429,7 +3428,7 @@ mod tests {
         frames.handed(65536, Some(5), now);
         assert!(frames.stop_reading(now, true));
         let mut heavy = PassedFrames::default();
-        heavy.handed(PASSED_RECEIVE_BUFFER, Some(1), now);
+        heavy.handed(PASSED_READ_AHEAD_BYTES, Some(1), now);
         heavy.handed(1, Some(2), now);
         assert!(heavy.stop_reading(now, true));
     }
